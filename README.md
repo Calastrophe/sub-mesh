@@ -35,13 +35,40 @@ irm https://raw.githubusercontent.com/Calastrophe/sub-mesh/main/install.ps1 | ie
 
 ## Usage
 
+Connect the daemon to your server. Setup writes `daemon.toml` for you:
+
 ```sh
-meshctl setup
-meshctl login codex
+meshctl setup http://mesh-host:7070
+```
+
+For an `http://` URL, the daemon checks the server's Tailscale identity. If
+the server runs under a different Tailscale login, or under an ACL tag, give
+that identity with `--tailscale-peer you@example.com` or
+`--tailscale-peer tag:mesh`. For an `https://` URL, the server's TLS
+certificate identifies it, so you don't need `--tailscale-peer`.
+
+Add the subscriptions this machine shares. Each login opens a browser. Add
+`--manual` to paste the code instead, for example over SSH:
+
+```sh
 meshctl login claude
+meshctl login codex
+```
+
+Check the daemon and its accounts:
+
+```sh
 meshctl status
+```
+
+After you edit `daemon.toml` by hand, restart the daemon to load it:
+
+```sh
 meshctl reload
 ```
+
+Run `meshctl help` to see the other commands, such as `pause`, `reserve` and
+`models`.
 
 ## Configuration
 
