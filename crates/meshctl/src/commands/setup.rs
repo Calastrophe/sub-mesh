@@ -12,7 +12,7 @@ pub(crate) fn run(
 ) -> Result<()> {
     let server_url = match server_url {
         Some(url) => url,
-        None => prompt("Mesh server URL (for example https://mesh.graybird.software): ")?,
+        None => prompt("Mesh server URL (for example http://mesh-host:7070): ")?,
     };
     let server_url = validate_url(&server_url)?;
 
@@ -219,11 +219,11 @@ mod tests {
     #[test]
     fn config_url_must_be_an_http_origin() {
         assert_eq!(
-            validate_url("https://mesh.graybird.software/").unwrap(),
-            "https://mesh.graybird.software"
+            validate_url("https://mesh.example.com/").unwrap(),
+            "https://mesh.example.com"
         );
-        assert!(validate_url("https://mesh.graybird.software/mesh").is_err());
-        assert!(validate_url("https://user@mesh.graybird.software").is_err());
+        assert!(validate_url("https://mesh.example.com/mesh").is_err());
+        assert!(validate_url("https://user@mesh.example.com").is_err());
     }
 
     #[test]

@@ -1,65 +1,61 @@
 # sub-mesh
 
-Pool Claude and Codex subscriptions across machines over Tailnet. Run
-`mesh-server` on an always-on Linux host and `mesh-daemon` on each machine
-with subscriptions. Use `meshctl` to manage the local daemon.
+Pool Claude and Codex subscriptions across your machines over Tailscale.
 
-## Install
+- **`mesh-server`** runs on an always-on Linux host and serves the API and dashboard.
+- **`mesh-daemon`** runs on each machine that has subscriptions.
+- **`meshctl`** manages the local daemon.
 
-Releases support x86_64 Linux and Windows. Replace `mesh-host` with your
-server's Tailscale name or IP address in the daemon and client commands.
+Releases support x86_64 Linux and Windows. In the examples below, replace
+`mesh-host` with your server's Tailscale name or IP address.
 
-**Server (Linux)**
+## Installation
+
+### Server (Linux)
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/Calastrophe/sub-mesh/main/install.sh | sh -s -- --server
 sudo tailscale set --operator=mesh
 ```
 
-The installer uses `sudo` to install the systemd service. The dashboard is
-at `http://mesh-host:7070/`. By default the server accepts peers owned by
-its own tailnet login.
+### Daemon
 
-**Daemon (Linux)**
+Linux:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/Calastrophe/sub-mesh/main/install.sh | sh -s -- --server-url http://mesh-host:7070
 ```
 
-**Daemon (Windows PowerShell)**
+Windows (PowerShell):
 
 ```powershell
 $env:MESH_SERVER_URL = 'http://mesh-host:7070'
 irm https://raw.githubusercontent.com/Calastrophe/sub-mesh/main/install.ps1 | iex
 ```
 
-Run `meshctl setup` on each client machine and enter the mesh server URL, such
-as `https://mesh.graybird.software`. HTTPS URLs use their TLS certificate for
-server identity. For direct HTTP over Tailscale, use its MagicDNS name or
-tailnet IP, such as `http://mesh-server:7070`; the daemon checks the server's
-Tailscale identity and setup asks for its login or ACL tag when needed.
-After editing `daemon.toml`, run `meshctl reload` to restart the installed
-daemon service and load the new settings.
+## Usage
 
-Run `meshctl login codex` or `meshctl login claude`, then check
-`meshctl status`. Run the installer again to upgrade.
-
-**Install a mesh client from your mesh website**
-
-Open `https://mesh.graybird.software/install.html` (or your configured mesh
-website) to download both client binaries and generate a `daemon.toml`
-configuration file for your mesh URL and optional Tailscale peer identity.
+```sh
+meshctl setup
+meshctl login codex
+meshctl login claude
+meshctl status
+meshctl reload
+```
 
 ## Configuration
 
-By default the server reads `/etc/mesh/server.toml`, and the daemon reads
-`~/.config/mesh/daemon.toml` on Linux (honoring `XDG_CONFIG_HOME`) and
-`%APPDATA%\mesh\daemon.toml` on Windows. Restart the service after a
-change.
+| File          | Location                                                                    |
+| ------------- | --------------------------------------------------------------------------- |
+| `server.toml` | `/etc/mesh/server.toml`                                                     |
+| `daemon.toml` | `~/.config/mesh/daemon.toml` (Linux), `%APPDATA%\mesh\daemon.toml` (Windows) |
 
-**Server**
+### Server
 
 ```toml
+[admins]                 # who may change settings in the dashboard
+logins = ["you@example.com"]
+
 [consumers]              # who may use the API and dashboard
 logins = ["you@example.com"]
 
@@ -68,39 +64,42 @@ logins = ["you@example.com"]
 tags = ["tag:mesh"]
 ```
 
-When both lists are empty, the server must use the daemon's own tailnet login.
-When a login or tag is listed, only those identities are trusted.
+With empty lists, only the server's own tailnet login is trusted. Admins can
+also edit the lists and approve access requests from the dashboard. Restart
+the service after a change.
 
-**Daemon**
+### Daemon
 
 ```toml
 server_url = "http://mesh-host:7070"
 
-[allowed_peers]          # which server to trust, http:// only
+[allowed_peers]          # the server's Tailscale login or tag
 logins = ["you@example.com"]
 ```
 
-**Reverse proxy**
+`[allowed_peers]` applies only to `http://` URLs. Leave it empty when the
+server uses the same Tailscale login as this machine. `https://` URLs identify
+the server by its TLS certificate instead.
 
-To run the server behind a reverse proxy that authenticates tailnet users
-and passes the caller's login in a header, add this to `server.toml`:
+### Reverse proxy
+
+To run the server behind a proxy that authenticates tailnet users and passes
+the caller's login in a header, add this to `server.toml`:
 
 ```toml
 [trusted_proxy]
-addrs = ["10.0.0.5"]      # the address the proxy connects from
+addrs = ["10.0.0.5"]
 header = "x-webauth-user" # the login header the proxy sets
 only = true               # refuse direct callers; no tailscaled needed
 ```
 
-The server trusts the header from these addresses alone, so make sure only
-the proxy can reach the server. With `only`, set explicit `logins` in
-`[consumers]` and `[daemons]`. Point
-daemons at the proxy with an `https://` `server_url` and leave
-`[allowed_peers]` empty.
+Make sure only the proxy can reach the server. With `only`, set explicit
+`logins` in `[consumers]` and `[daemons]`, and point daemons at the proxy's
+`https://` URL.
 
 ## Clients
 
-**Claude Code**
+### Claude Code
 
 ```sh
 export ANTHROPIC_BASE_URL=http://mesh-host:7070/claude
@@ -108,9 +107,9 @@ export ANTHROPIC_AUTH_TOKEN=mesh
 export CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1
 ```
 
-**Codex CLI**
+### Codex CLI
 
-Set `MESH_API_KEY` to any value and add this to `~/.codex/config.toml`.
+Set `MESH_API_KEY` to any value and add this to `~/.codex/config.toml`:
 
 ```toml
 model_provider = "mesh"
