@@ -231,6 +231,48 @@ async fn a_request_goes_over_the_tunnel_with_its_path_query_and_body() {
 }
 
 #[tokio::test]
+async fn a_gemini_request_keeps_its_method_path_and_asks_for_a_plain_answer() {
+    let stub = Stub::new();
+    stub.on(
+        Method::POST,
+        "/relay/g/v1internal:streamGenerateContent",
+        Reply::status(200)
+            .header("content-type", "text/event-stream")
+            .body("data: {\"response\":{\"usageMetadata\":{\"promptTokenCount\":3}}}\n\n"),
+    );
+    let gemini = AccountReport {
+        provider: Provider::Gemini,
+        ..account("g", 0.7)
+    };
+    let addr = serve(relay_state(stub.router(), vec![gemini]).await).await;
+    let client = reqwest::Client::new();
+    let response = client
+        .post(format!(
+            "http://{addr}/gemini/v1internal:streamGenerateContent?alt=sse"
+        ))
+        .header("accept-encoding", "gzip")
+        .header("content-type", "application/json")
+        .body(r#"{"model":"gemini-3-flash-preview","request":{"session_id":"s"}}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let seen = stub.seen();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].query.as_deref(), Some("alt=sse"));
+    assert_eq!(seen[0].headers["accept-encoding"], "identity");
+
+    let refused = client
+        .post(format!("http://{addr}/gemini/v1internal:onboardUser"))
+        .body("{}")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), 404);
+    assert_eq!(stub.seen().len(), 1);
+}
+
+#[tokio::test]
 async fn http_retries_mesh_denials_and_upstream_429s() {
     let stub = relays(vec![
         ("a", denied()),
@@ -302,6 +344,51 @@ async fn a_claude_throttle_is_passed_on_without_resting_the_account() {
     assert_eq!(view.cooldown_until, None);
     stub.on(Method::POST, path, Reply::status(200).body("served"));
     let response = send().await.unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.text().await.unwrap(), "served");
+    assert_eq!(stub.calls(path), 2);
+}
+
+#[tokio::test]
+async fn a_gemini_429_is_passed_on_without_resting_the_account() {
+    let path = "/relay/g/v1internal:generateContent";
+    let stub = Stub::new();
+    stub.on(
+        Method::POST,
+        path,
+        Reply::status(429)
+            .header("retry-after", "30")
+            .body(r#"{"error":{"code":429,"message":"quota","status":"RESOURCE_EXHAUSTED"}}"#),
+    );
+    let gemini = AccountReport {
+        provider: Provider::Gemini,
+        ..account("g", 0.5)
+    };
+    let state = relay_state(stub.router(), vec![gemini]).await;
+    let addr = serve(state.clone()).await;
+    let send = |model: &str| {
+        reqwest::Client::new()
+            .post(format!("http://{addr}/gemini/v1internal:generateContent"))
+            .header("content-type", "application/json")
+            .body(format!(r#"{{"model":"{model}","request":{{}}}}"#))
+            .send()
+    };
+    let response = send("gemini-3-pro-preview").await.unwrap();
+    assert_eq!(response.status(), 429);
+    assert!(
+        response
+            .text()
+            .await
+            .unwrap()
+            .contains("RESOURCE_EXHAUSTED"),
+        "the client sees Google's own 429"
+    );
+    let view = state
+        .with_registry(|r| r.view(&"g".parse().unwrap(), Utc::now()))
+        .unwrap();
+    assert_eq!(view.cooldown_until, None);
+    stub.on(Method::POST, path, Reply::status(200).body("served"));
+    let response = send("gemini-3-flash-preview").await.unwrap();
     assert_eq!(response.status(), 200);
     assert_eq!(response.text().await.unwrap(), "served");
     assert_eq!(stub.calls(path), 2);

@@ -28,7 +28,11 @@ pub(crate) struct Cli {
 #[derive(Subcommand)]
 pub(crate) enum Command {
     /// Log in to a provider and save the account.
+    ///
+    /// For a Gemini Workspace or Standard tier account, set
+    /// GOOGLE_CLOUD_PROJECT to the Google Cloud project to use.
     Login {
+        /// codex, claude, or gemini.
         provider: Provider,
         /// Paste the redirect URL or code instead of using a browser callback.
         #[arg(long)]

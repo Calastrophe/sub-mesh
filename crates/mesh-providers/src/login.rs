@@ -1,5 +1,6 @@
 //! The interactive OAuth login: PKCE, the browser URL, the local callback
-//! (or a pasted code), and the code exchange.
+//! (or a pasted code), the code exchange, and for Gemini the account's
+//! Google Cloud project.
 
 use std::time::Duration;
 
@@ -11,7 +12,7 @@ use url::Url;
 use self::callback::CallbackServer;
 use self::pkce::Pkce;
 use crate::oauth::{self, CodeExchange};
-use crate::{Endpoints, LoginOptions, ProviderError, StoredAccount};
+use crate::{Endpoints, LoginOptions, ProviderError, StoredAccount, gemini};
 
 mod callback;
 mod pkce;
@@ -33,10 +34,14 @@ pub(crate) async fn run(
     );
 
     let code = if options.manual {
-        eprintln!(
-            "After you approve, the browser goes to a localhost address that does not load.\n\
-             Copy the whole URL from the address bar (or just the code) and paste it here:"
-        );
+        if oauth::app(provider).manual_redirect_uri.is_some() {
+            eprintln!("After you approve, copy the code the page shows and paste it here:");
+        } else {
+            eprintln!(
+                "After you approve, the browser goes to a localhost address that does not load.\n\
+                 Copy the whole URL from the address bar (or just the code) and paste it here:"
+            );
+        }
         flow.read_code(&mut BufReader::new(tokio::io::stdin()), LOGIN_TIMEOUT)
             .await?
     } else {
@@ -58,6 +63,9 @@ struct LoginFlow<'endpoints> {
     redirect_uri: String,
     authorize_url: Url,
     server: Option<CallbackServer>,
+    /// What a Gemini login's project lookup takes from outside the account.
+    /// `None` reads it from the environment when the lookup runs.
+    gemini_setup: Option<gemini::Setup>,
 }
 
 impl<'endpoints> LoginFlow<'endpoints> {
@@ -75,7 +83,10 @@ impl<'endpoints> LoginFlow<'endpoints> {
             let port = server.port();
             (Some(server), port)
         };
-        let redirect_uri = format!("http://localhost:{port}{}", app.callback_path);
+        let redirect_uri = match app.manual_redirect_uri.filter(|_| manual) {
+            Some(uri) => uri.to_owned(),
+            None => format!("http://{}:{port}{}", app.callback_host, app.callback_path),
+        };
         let authorize_url = oauth::authorize_url(endpoints, &redirect_uri, &pkce.challenge, &state);
         Ok(LoginFlow {
             endpoints,
@@ -84,6 +95,7 @@ impl<'endpoints> LoginFlow<'endpoints> {
             redirect_uri,
             authorize_url,
             server,
+            gemini_setup: None,
         })
     }
 
@@ -119,7 +131,8 @@ impl<'endpoints> LoginFlow<'endpoints> {
         parse_pasted(&line, &self.state)
     }
 
-    /// Exchange `code` for tokens and build the new account.
+    /// Exchange `code` for tokens and build the new account. A Gemini
+    /// account also gets the project that Code Assist bills it to.
     async fn complete(
         &self,
         client: &reqwest::Client,
@@ -133,11 +146,27 @@ impl<'endpoints> LoginFlow<'endpoints> {
             code,
         };
         let tokens = oauth::exchange_code(client, self.endpoints, &exchange).await?;
-        let credentials = tokens.into_credentials(provider, Utc::now())?;
-        if provider == Provider::Codex && credentials.chatgpt_account_id.is_none() {
-            tracing::warn!(
-                "the Codex id_token has no ChatGPT account id; requests may be rejected"
-            );
+        let mut credentials = tokens.into_credentials(provider, Utc::now())?;
+        match provider {
+            Provider::Codex if credentials.chatgpt_account_id.is_none() => {
+                tracing::warn!(
+                    "the Codex id_token has no ChatGPT account id; requests may be rejected"
+                );
+            }
+            Provider::Codex | Provider::Claude => {}
+            Provider::Gemini => {
+                let from_env;
+                let setup = match &self.gemini_setup {
+                    Some(setup) => setup,
+                    None => {
+                        from_env = gemini::Setup::from_env();
+                        &from_env
+                    }
+                };
+                let project =
+                    gemini::discover_project(client, self.endpoints, &credentials, setup).await?;
+                credentials.gemini_project_id = Some(project);
+            }
         }
         Ok(StoredAccount {
             id: new_account_id(provider),

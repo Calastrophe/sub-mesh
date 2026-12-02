@@ -4,6 +4,7 @@
 //! accepts any method.
 
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -20,10 +21,11 @@ use http::{HeaderMap, Method, StatusCode, Uri};
 use mesh_core::protocol::{
     DENIED_HEADER, DENIED_MODEL, HEADROOM_HEADER, HeadroomHint, MODEL_HEADER, RELAY_PREFIX,
 };
-use mesh_core::{AccountId, Admission, DenyReason, Provider, Window};
+use mesh_core::{AccountId, Admission, DenyReason, GeminiMethod, Provider, Window};
 use mesh_providers::{Credentials, ProviderError};
 use mesh_relay::{MeshHeaders, UpstreamSocket};
 use serde::Deserialize;
+use serde_json::value::RawValue;
 use url::Url;
 
 use crate::api;
@@ -78,11 +80,24 @@ async fn relay(
                 .into_response();
         }
     };
+    let gemini = match account.provider {
+        Provider::Codex | Provider::Claude => None,
+        Provider::Gemini => {
+            let path = path_and_query
+                .split_once('?')
+                .map_or(path_and_query.as_str(), |(path, _)| path);
+            let Some(method) = GeminiMethod::from_path(path) else {
+                return (StatusCode::NOT_FOUND, "unsupported Gemini method\n").into_response();
+            };
+            Some(method)
+        }
+    };
     let call = Call {
         state: &state,
         account: &account,
         url,
         headers: &parts.headers,
+        gemini,
     };
     if mesh_relay::is_websocket_request(&parts) {
         let Ok(upgrade) = ws else {
@@ -150,6 +165,9 @@ struct Call<'a> {
     account: &'a Arc<AccountState>,
     url: Url,
     headers: &'a HeaderMap,
+    /// The Code Assist method of a Gemini request. The server relays no
+    /// other, and the daemon must know the method to rewrite its body.
+    gemini: Option<GeminiMethod>,
 }
 
 impl Call<'_> {
@@ -190,6 +208,7 @@ impl Call<'_> {
     /// Merge windows seen in upstream headers and return the new admission.
     /// A Claude `429` names its spent windows in its headers, and one that
     /// names none is a short throttle, so only a Codex `429` flags a window.
+    /// Gemini sends no window headers; its quota comes from the usage poll.
     fn learn(&self, headers: &HeaderMap, rate_limited: bool) -> Admission {
         let now = Utc::now();
         let mut windows =
@@ -207,12 +226,12 @@ impl Call<'_> {
 
     fn model_refusal(&self, method: &Method, body: &[u8]) -> Option<Response> {
         let models = self.state.effective_models(self.account)?;
-        if !self
-            .headers
-            .get_all(CONTENT_ENCODING)
-            .iter()
-            .all(|value| value.as_bytes().eq_ignore_ascii_case(b"identity"))
-        {
+        // Of Gemini's methods only the generate calls name a model, as the
+        // server's routing also assumes.
+        if self.gemini.is_some_and(|method| !method.generates()) {
+            return None;
+        }
+        if !identity_encoded(self.headers) {
             return Some(unreadable_model_response());
         }
         match request_model(body) {
@@ -229,6 +248,50 @@ impl Call<'_> {
         }
     }
 
+    /// Bill a Gemini request to the account's project, whatever project the
+    /// consumer named (see [`gemini_body`]). Other bodies pass as they are.
+    /// The error is the refusal of a body that cannot be rewritten, or of
+    /// an account without a stored project.
+    fn upstream_body(
+        &self,
+        body: &Bytes,
+        credentials: &Credentials,
+    ) -> Result<Bytes, (StatusCode, &'static str)> {
+        let Some(method) = self
+            .gemini
+            .filter(|method| method.project_fields().is_some())
+        else {
+            return Ok(body.clone());
+        };
+        let Some(project) = credentials
+            .gemini_project_id
+            .as_deref()
+            .filter(|project| !project.is_empty())
+        else {
+            return Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                "no Google Cloud project is stored for this Gemini account; log in again\n",
+            ));
+        };
+        if body.is_empty() {
+            return Ok(body.clone());
+        }
+        if !identity_encoded(self.headers) {
+            return Err((
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "a Gemini request body must not be compressed\n",
+            ));
+        }
+        match gemini_body(body, method, project) {
+            Ok(Some(rewritten)) => Ok(rewritten.into()),
+            Ok(None) => Ok(body.clone()),
+            Err(_) => Err((
+                StatusCode::BAD_REQUEST,
+                "the Gemini request body is not valid JSON\n",
+            )),
+        }
+    }
+
     async fn http(self, method: Method, body: Bytes, mut credentials: Credentials) -> Response {
         let mut retried = false;
         let response = loop {
@@ -238,13 +301,17 @@ impl Call<'_> {
             if let Some(response) = self.model_refusal(&method, &body) {
                 return response;
             }
+            let upstream_body = match self.upstream_body(&body, &credentials) {
+                Ok(body) => body,
+                Err(refusal) => return refusal.into_response(),
+            };
             let headers = self.upstream_headers(&credentials);
             let response = match mesh_relay::send(
                 &self.state.upstream,
                 method.clone(),
                 self.url.clone(),
                 headers,
-                body.clone(),
+                upstream_body,
             )
             .await
             {
@@ -422,6 +489,64 @@ pub(crate) fn request_model(body: &[u8]) -> BodyModel<'_> {
         Ok(ModelField { model: None }) => BodyModel::Absent,
         Err(_) => BodyModel::Unreadable,
     }
+}
+
+/// Whether the request body has no `Content-Encoding` other than `identity`.
+fn identity_encoded(headers: &HeaderMap) -> bool {
+    headers
+        .get_all(CONTENT_ENCODING)
+        .iter()
+        .all(|value| value.as_bytes().eq_ignore_ascii_case(b"identity"))
+}
+
+/// Name `project` in the body of a Gemini `method`, in the fields that
+/// [`GeminiMethod::project_fields`] names, and drop `enabled_credit_types`,
+/// which would spend the account owner's Google AI credits. Google reads a
+/// field under its snake_case and its camelCase name, so every spelling of
+/// these fields that the consumer sent is dropped (see [`same_field`]).
+/// Only the top level, and `metadata` when it is an object, are parsed; the
+/// rest is copied as it is.
+///
+/// `None` when the method takes no project, so there is nothing to rewrite.
+/// A body that is not a JSON object is an error: it is never sent on with
+/// the consumer's own fields.
+pub(crate) fn gemini_body(
+    body: &[u8],
+    method: GeminiMethod,
+    project: &str,
+) -> Result<Option<Vec<u8>>, serde_json::Error> {
+    type Object = BTreeMap<String, Box<RawValue>>;
+    let Some(fields) = method.project_fields() else {
+        return Ok(None);
+    };
+    let mut object: Object = serde_json::from_slice(body)?;
+    let project = serde_json::value::to_raw_value(project)?;
+    if fields.duet_project
+        && let Some(metadata) = object.get_mut("metadata")
+        && metadata.get().starts_with('{')
+    {
+        let mut members: Object = serde_json::from_str(metadata.get())?;
+        members.retain(|name, _| !same_field(name, DUET_PROJECT));
+        members.insert(DUET_PROJECT.to_owned(), project.clone());
+        *metadata = serde_json::value::to_raw_value(&members)?;
+    }
+    object.retain(|name, _| !same_field(name, fields.top_level) && !same_field(name, CREDIT_TYPES));
+    object.insert(fields.top_level.to_owned(), project);
+    serde_json::to_vec(&object).map(Some)
+}
+
+const DUET_PROJECT: &str = "duetProject";
+const CREDIT_TYPES: &str = "enabled_credit_types";
+
+/// Whether `name` is a spelling of the JSON field `field`: the same letters,
+/// whatever their case and wherever the underscores are.
+fn same_field(name: &str, field: &str) -> bool {
+    fn letters(text: &str) -> impl Iterator<Item = u8> + '_ {
+        text.bytes()
+            .filter(|byte| *byte != b'_')
+            .map(|byte| byte.to_ascii_lowercase())
+    }
+    letters(name).eq(letters(field))
 }
 
 /// The refusal for a JSON body whose model cannot be read for certain, on an

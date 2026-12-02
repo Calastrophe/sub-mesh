@@ -7,7 +7,7 @@
 #   sudo systemctl enable --now mesh-server
 
 [Unit]
-Description=mesh server (pooled Codex and Claude subscriptions)
+Description=mesh server (pooled Codex, Claude, and Gemini subscriptions)
 Wants=network-online.target
 After=network-online.target tailscaled.service
 

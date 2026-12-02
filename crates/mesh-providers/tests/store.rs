@@ -22,6 +22,7 @@ fn account(id: &str, provider: Provider) -> StoredAccount {
             expires_at: Some(Utc.with_ymd_and_hms(2030, 1, 2, 3, 4, 5).unwrap()),
             chatgpt_account_id: (provider == Provider::Codex).then(|| "acct".to_owned()),
             email: Some("me@example.com".to_owned()),
+            gemini_project_id: None,
         },
     }
 }

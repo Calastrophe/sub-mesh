@@ -1,6 +1,6 @@
 [package]
 name = "mesh-providers"
-description = "Login, token refresh, auth headers, and usage windows for Codex and Claude"
+description = "Login, token refresh, auth headers, and usage windows for Codex, Claude, and Gemini"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

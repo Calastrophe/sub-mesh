@@ -163,6 +163,27 @@ fn only_model_endpoints_are_scanned_for_usage() {
     );
     assert_eq!(kind(Provider::Claude, "v1/messages", ok, &stream), "events");
     assert_eq!(kind(Provider::Claude, "v1/messages", ok, &json), "document");
+    assert_eq!(
+        kind(
+            Provider::Gemini,
+            "v1internal:streamGenerateContent",
+            ok,
+            &stream
+        ),
+        "events"
+    );
+    assert_eq!(
+        kind(Provider::Gemini, "v1internal:generateContent", ok, &json),
+        "document"
+    );
+    assert_eq!(
+        kind(Provider::Gemini, "v1internal:countTokens", ok, &json),
+        "nothing"
+    );
+    assert_eq!(
+        kind(Provider::Gemini, "v1internal:loadCodeAssist", ok, &json),
+        "nothing"
+    );
 
     assert_eq!(kind(Provider::Codex, "models", ok, &json), "nothing");
     assert_eq!(kind(Provider::Claude, "v1/models", ok, &json), "nothing");
@@ -295,4 +316,32 @@ fn a_sniffed_stream_loses_no_bytes_that_decided_it() {
     );
     assert_eq!(found.responses, 1);
     assert_eq!(found.usage.map(|usage| usage.input), Some(1));
+}
+
+#[test]
+fn a_gemini_stream_counts_its_last_usage_snapshot() {
+    let stream = concat!(
+        "data: {\"response\": {\"candidates\": [{\"content\": {\"parts\": [{\"text\": \"Hi\"}]}}],",
+        " \"usageMetadata\": {\"promptTokenCount\": 50, \"candidatesTokenCount\": 1, \"totalTokenCount\": 51}},",
+        " \"traceId\": \"t\"}\r\n\r\n",
+        "data: {\"response\": {\"candidates\": [{\"content\": {\"parts\": [{\"text\": \" there\"}]},",
+        " \"finishReason\": \"STOP\"}], \"usageMetadata\": {\"promptTokenCount\": 50,",
+        " \"cachedContentTokenCount\": 20, \"candidatesTokenCount\": 6, \"thoughtsTokenCount\": 4,",
+        " \"totalTokenCount\": 60}}, \"traceId\": \"t\"}\r\n\r\n",
+    );
+    let bytes = stream.as_bytes();
+    for size in [1, 9, bytes.len()] {
+        let chunks: Vec<&[u8]> = bytes.chunks(size).collect();
+        let found = read(
+            event_stream(Provider::Gemini, "v1internal:streamGenerateContent"),
+            &chunks,
+        );
+        assert_eq!(found.responses, 1, "chunks of {size}");
+        let usage = found.usage.unwrap();
+        assert_eq!(
+            (usage.input, usage.cache_read, usage.output, usage.reasoning),
+            (50, 20, 10, 4),
+            "chunks of {size}"
+        );
+    }
 }

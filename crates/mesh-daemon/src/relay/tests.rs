@@ -1,10 +1,10 @@
 use http::{StatusCode, Uri};
 use mesh_core::protocol::{DENIED_HEADER, DENIED_MODEL, HEADROOM_HEADER};
-use mesh_core::{Admission, DenyReason, Window};
+use mesh_core::{Admission, DenyReason, GeminiMethod, Window};
 
 use super::{
-    BodyModel, denied_model_response, denied_response, deny_kind, headroom_headers, mark_limited,
-    request_model, split_relay_uri, to_ws_url,
+    BodyModel, denied_model_response, denied_response, deny_kind, gemini_body, headroom_headers,
+    mark_limited, request_model, split_relay_uri, to_ws_url,
 };
 
 fn window(id: &str, used: f64) -> Window {
@@ -270,4 +270,135 @@ fn a_disallowed_model_is_answered_and_others_pass() {
     let event: serde_json::Value = serde_json::from_str(&event).unwrap();
     assert_eq!(event["status"], 400);
     let _ = std::fs::remove_dir_all(&state.settings.data_dir);
+}
+
+fn rewritten(body: &str, method: GeminiMethod) -> serde_json::Value {
+    let body = gemini_body(body.as_bytes(), method, "account-project")
+        .unwrap()
+        .expect("a JSON object is rewritten");
+    serde_json::from_slice(&body).unwrap()
+}
+
+#[test]
+fn gemini_requests_are_billed_to_the_account_project() {
+    let body = r#"{"model":"gemini-3-pro-preview","project":"consumer","user_prompt_id":"p",
+        "request":{"contents":[{"role":"user","parts":[{"text":"hi \u00e9"}]}],
+                   "session_id":"s","project":"nested stays"},"project":"again"}"#;
+    assert_eq!(
+        rewritten(body, GeminiMethod::StreamGenerateContent),
+        serde_json::json!({
+            "model": "gemini-3-pro-preview",
+            "project": "account-project",
+            "user_prompt_id": "p",
+            "request": {"contents": [{"role": "user", "parts": [{"text": "hi \u{e9}"}]}],
+                        "session_id": "s", "project": "nested stays"},
+        })
+    );
+    for method in [
+        GeminiMethod::RetrieveUserQuota,
+        GeminiMethod::FetchAdminControls,
+        GeminiMethod::RecordCodeAssistMetrics,
+    ] {
+        assert_eq!(
+            rewritten(
+                r#"{"pro\u006aect":"consumer","metadata":{"duetProject":"x"}}"#,
+                method
+            ),
+            serde_json::json!({"project": "account-project", "metadata": {"duetProject": "x"}}),
+            "{method:?}"
+        );
+    }
+}
+
+#[test]
+fn a_generate_call_cannot_spend_the_owners_credits() {
+    let body = r#"{"model":"m","project":"consumer","request":{"contents":[]},
+        "enabled_credit_types":["GOOGLE_ONE_AI"],"enabled_credit_types":["GOOGLE_ONE_AI"]}"#;
+    for method in [
+        GeminiMethod::GenerateContent,
+        GeminiMethod::StreamGenerateContent,
+    ] {
+        assert_eq!(
+            rewritten(body, method),
+            serde_json::json!({"model": "m", "project": "account-project",
+                               "request": {"contents": []}}),
+            "{method:?}"
+        );
+    }
+}
+
+#[test]
+fn every_spelling_of_a_rewritten_field_is_dropped() {
+    let body = r#"{"model":"m","Project":"consumer","request":{},
+        "enabledCreditTypes":["GOOGLE_ONE_AI"],"ENABLED_CREDIT_TYPES":["GOOGLE_ONE_AI"]}"#;
+    assert_eq!(
+        rewritten(body, GeminiMethod::GenerateContent),
+        serde_json::json!({"model": "m", "project": "account-project", "request": {}})
+    );
+    let body = r#"{"cloudaicompanion_project":"consumer","enabled_credit_types":["GOOGLE_ONE_AI"],
+        "metadata":{"duet_project":"consumer","pluginType":"GEMINI"}}"#;
+    assert_eq!(
+        rewritten(body, GeminiMethod::LoadCodeAssist),
+        serde_json::json!({
+            "cloudaicompanionProject": "account-project",
+            "metadata": {"duetProject": "account-project", "pluginType": "GEMINI"},
+        })
+    );
+}
+
+#[test]
+fn gemini_setup_and_experiments_name_the_project_in_metadata_too() {
+    let body = r#"{"cloudaicompanionProject":"consumer",
+        "metadata":{"pluginType":"GEMINI","duetProject":"consumer"}}"#;
+    assert_eq!(
+        rewritten(body, GeminiMethod::LoadCodeAssist),
+        serde_json::json!({
+            "cloudaicompanionProject": "account-project",
+            "metadata": {"pluginType": "GEMINI", "duetProject": "account-project"},
+        })
+    );
+    assert_eq!(
+        rewritten(r#"{"metadata":null}"#, GeminiMethod::LoadCodeAssist),
+        serde_json::json!({"cloudaicompanionProject": "account-project", "metadata": null})
+    );
+    let body = r#"{"project":"consumer","metadata":{"ideName":"IDE","duetProject":"consumer"}}"#;
+    assert_eq!(
+        rewritten(body, GeminiMethod::ListExperiments),
+        serde_json::json!({
+            "project": "account-project",
+            "metadata": {"ideName": "IDE", "duetProject": "account-project"},
+        })
+    );
+}
+
+#[test]
+fn methods_without_a_project_pass_as_they_are() {
+    let body = br#"{"request":{"model":"m","contents":[]}}"#;
+    assert_eq!(
+        gemini_body(body, GeminiMethod::CountTokens, "p").unwrap(),
+        None
+    );
+    assert_eq!(
+        gemini_body(b"", GeminiMethod::GetCodeAssistGlobalUserSetting, "p").unwrap(),
+        None
+    );
+}
+
+#[test]
+fn a_body_that_is_no_json_object_is_never_sent_on() {
+    for bad in [
+        "  ",
+        "[1]",
+        "null",
+        "plain text",
+        "\u{feff}{\"project\":\"consumer\"}",
+        "{",
+        r#"{"project":}"#,
+        "{} trailing",
+    ] {
+        assert!(
+            gemini_body(bad.as_bytes(), GeminiMethod::GenerateContent, "p").is_err(),
+            "{bad:?}"
+        );
+    }
 }

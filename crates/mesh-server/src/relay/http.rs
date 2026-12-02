@@ -64,7 +64,8 @@ pub(super) async fn relay(run: &mut Run<'_>, job: &Job<'_>, body: Bytes) -> Resp
     let mut model_refusals = 0;
     let mut candidates = candidates.into_iter();
     let mut headers = job.headers.clone();
-    if run.provider == Provider::Claude {
+    // Ask for a plain answer, so that the tracker can read its usage.
+    if matches!(run.provider, Provider::Claude | Provider::Gemini) {
         headers.insert(
             header::ACCEPT_ENCODING,
             HeaderValue::from_static("identity"),

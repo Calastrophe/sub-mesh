@@ -7,7 +7,7 @@ use mesh_core::{Provider, Window};
 use serde::Serialize;
 
 use crate::oauth::{REQUEST_TIMEOUT, USER_AGENT as MESH_USER_AGENT, read_response};
-use crate::{Credentials, Endpoints, ProviderError, apply_auth, claude, codex};
+use crate::{Credentials, Endpoints, ProviderError, apply_auth, claude, codex, gemini};
 
 /// A provider's usage response and the windows read from it.
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -17,7 +17,8 @@ pub struct Usage {
     pub windows: Vec<Window>,
 }
 
-/// GET the usage endpoint and return its JSON body.
+/// Call the usage endpoint and return its JSON body. Gemini's is a POST
+/// that names the account's project; the others are a GET.
 async fn fetch(
     client: &reqwest::Client,
     endpoints: &Endpoints,
@@ -28,8 +29,13 @@ async fn fetch(
     headers.insert(USER_AGENT, HeaderValue::from_static(MESH_USER_AGENT));
     apply_auth(endpoints.provider, credentials, &mut headers);
 
-    let response = client
-        .get(endpoints.usage_url.clone())
+    let request = match endpoints.provider {
+        Provider::Gemini => client
+            .post(endpoints.usage_url.clone())
+            .json(&gemini::usage_body(credentials)?),
+        Provider::Codex | Provider::Claude => client.get(endpoints.usage_url.clone()),
+    };
+    let response = request
         .headers(headers)
         .timeout(REQUEST_TIMEOUT)
         .send()
@@ -46,7 +52,7 @@ async fn fetch(
     Ok(serde_json::from_slice(&body)?)
 }
 
-/// GET the usage endpoint and read its windows.
+/// Call the usage endpoint and read its windows.
 pub(crate) async fn poll(
     client: &reqwest::Client,
     endpoints: &Endpoints,
@@ -57,6 +63,7 @@ pub(crate) async fn poll(
     let windows = match endpoints.provider {
         Provider::Codex => codex::parse_usage(&raw, now),
         Provider::Claude => claude::parse_usage(&raw),
+        Provider::Gemini => gemini::parse_usage(&raw),
     };
     Ok(Usage { raw, windows })
 }

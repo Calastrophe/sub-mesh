@@ -70,7 +70,7 @@ fn row_cells(
         .iter()
         .map(|&class| match window_of(&sub.windows, class) {
             Some(window) => window_bar(window, sub.reserve.reserve_for(window), now).into_any(),
-            None => no_window(class).into_any(),
+            None => no_window(class, sub.provider).into_any(),
         })
         .collect_view();
     let filled = format::priority_dots(sub.score, best);
@@ -152,6 +152,7 @@ pub fn SubscriptionRow(id: AccountId) -> impl IntoView {
                                         id=id.clone()
                                         initial=sub.reserve.clone()
                                         five_hour=store.shows_five_hour(sub.provider)
+                                        weekly_name=format::weekly_name(sub.provider)
                                         on_close=on_close
                                     />
                                 }
