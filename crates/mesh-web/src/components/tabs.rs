@@ -3,10 +3,11 @@ use mesh_core::Provider;
 
 use crate::summary::Filter;
 
-const TABS: [(&str, Filter); 3] = [
+const TABS: [(&str, Filter); 4] = [
     ("All", Filter::All),
     ("Claude", Filter::Only(Provider::Claude)),
     ("Codex", Filter::Only(Provider::Codex)),
+    ("Gemini", Filter::Only(Provider::Gemini)),
 ];
 
 /// Tabs that pick which providers a list shows, each with the number of

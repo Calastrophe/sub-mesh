@@ -123,6 +123,46 @@ fn codex_key_is_the_prompt_cache_key() {
     );
 }
 
+fn gemini_body(session_id: &str) -> String {
+    format!(
+        r#"{{"model":"gemini-3-flash-preview","project":"p","user_prompt_id":"u","request":{{"contents":[{{"role":"user","parts":[{{"text":"hi"}}]}}],"session_id":"{session_id}"}}}}"#
+    )
+}
+
+#[test]
+fn gemini_key_is_the_request_session_id_and_the_model_is_top_level() {
+    let body = gemini_body("sess-42");
+    assert_eq!(
+        small_body_hints(Provider::Gemini, &json_headers(), body.as_bytes()),
+        BodyHints {
+            session: Some("sess-42".to_owned()),
+            ttl: None,
+            model: Some("gemini-3-flash-preview".to_owned()),
+        }
+    );
+    assert_eq!(
+        large_body_hints(Provider::Gemini, body.as_bytes())
+            .session
+            .as_deref(),
+        Some("sess-42")
+    );
+    for other in [
+        r#"{"model":"m","session_id":"top-level"}"#,
+        r#"{"model":"m","request":"text"}"#,
+        r#"{"model":"m","request":{"session_id":7}}"#,
+    ] {
+        assert_eq!(
+            key(Provider::Gemini, &json_headers(), other.as_bytes()),
+            None,
+            "{other}"
+        );
+    }
+    assert_eq!(
+        from_headers(Provider::Gemini, &headers(&[("session_id", "h")])).as_deref(),
+        Some("h")
+    );
+}
+
 #[test]
 fn each_provider_reads_only_its_own_field() {
     let claude = claude_body(CLAUDE_USER);
@@ -648,7 +688,7 @@ fn a_model_that_is_not_a_model_id_says_nothing_and_hides_nothing() {
             &format!(r#""{escaped_long}""#),
         ] {
             let body = format!(
-                r#"{{"model":{value},"prompt_cache_key":"k","metadata":{{"user_id":"u"}}}}"#
+                r#"{{"model":{value},"prompt_cache_key":"k","metadata":{{"user_id":"u"}},"request":{{"session_id":"s"}}}}"#
             );
             let hints = small_body_hints(provider, &json_headers(), body.as_bytes());
             assert_eq!(hints.model, None, "{provider}: {value}");

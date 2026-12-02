@@ -13,6 +13,9 @@ pub struct Credentials {
     /// ChatGPT account id, sent as `ChatGPT-Account-ID` (Codex only).
     pub chatgpt_account_id: Option<String>,
     pub email: Option<String>,
+    /// Google Cloud project that Gemini requests are billed to (Gemini only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gemini_project_id: Option<String>,
 }
 
 impl Credentials {
@@ -36,6 +39,7 @@ impl fmt::Debug for Credentials {
             .field("expires_at", &self.expires_at)
             .field("chatgpt_account_id", &self.chatgpt_account_id)
             .field("email", &self.email)
+            .field("gemini_project_id", &self.gemini_project_id)
             .finish()
     }
 }

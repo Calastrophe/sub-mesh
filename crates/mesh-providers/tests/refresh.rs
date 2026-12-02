@@ -14,6 +14,7 @@ fn credentials(refresh_token: Option<&str>) -> Credentials {
         expires_at: Some(Utc::now() - Duration::minutes(1)),
         chatgpt_account_id: Some("old-account".to_owned()),
         email: Some("old@example.com".to_owned()),
+        gemini_project_id: Some("old-project".to_owned()),
     }
 }
 
@@ -278,4 +279,61 @@ async fn oversized_token_response_keeps_existing_credentials() {
     assert!(matches!(result, Err(ProviderError::Other(message)) if message.contains("too large")));
     assert_eq!(credentials.access_token, "old-access");
     assert_eq!(credentials.refresh_token.as_deref(), Some("old-refresh"));
+}
+
+#[tokio::test]
+async fn gemini_refresh_is_a_form_with_the_secret_and_keeps_the_project() {
+    let server = MockServer::start().await;
+    mock_token(
+        &server,
+        ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": "ya29.new",
+            "expires_in": 3599,
+            "id_token": jwt(&json!({"email": "g@example.com"})),
+            "token_type": "Bearer",
+        })),
+    )
+    .await;
+
+    let mut credentials = credentials(Some("old-refresh"));
+    refresh_with(
+        &reqwest::Client::new(),
+        &mut credentials,
+        &endpoints(Provider::Gemini, &server),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(credentials.access_token, "ya29.new");
+    assert_eq!(credentials.refresh_token.as_deref(), Some("old-refresh"));
+    assert_eq!(credentials.email.as_deref(), Some("g@example.com"));
+    assert_eq!(
+        credentials.gemini_project_id.as_deref(),
+        Some("old-project")
+    );
+
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(
+        requests[0].headers.get("content-type").unwrap(),
+        "application/x-www-form-urlencoded"
+    );
+    let form: std::collections::BTreeMap<String, String> =
+        url::form_urlencoded::parse(&requests[0].body)
+            .into_owned()
+            .collect();
+    assert_eq!(
+        form,
+        [
+            (
+                "client_id",
+                "681255809395-oo8ft2oprdrnp9e3aqf6av3hmdib135j.apps.googleusercontent.com"
+            ),
+            ("client_secret", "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"),
+            ("grant_type", "refresh_token"),
+            ("refresh_token", "old-refresh"),
+        ]
+        .map(|(key, value)| (key.to_owned(), value.to_owned()))
+        .into()
+    );
 }

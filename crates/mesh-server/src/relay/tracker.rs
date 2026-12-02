@@ -25,7 +25,7 @@ use std::mem;
 use axum::http::header::{CONTENT_ENCODING, CONTENT_TYPE};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
-use mesh_core::Provider;
+use mesh_core::{GeminiMethod, Provider};
 
 use super::usage::{Tally, error_message};
 use crate::db::Completion;
@@ -255,6 +255,7 @@ fn is_model_endpoint(provider: Provider, path: &str) -> bool {
     match provider {
         Provider::Codex => matches!(path, "responses" | "responses/compact"),
         Provider::Claude => path == "v1/messages",
+        Provider::Gemini => GeminiMethod::from_path(path).is_some_and(GeminiMethod::generates),
     }
 }
 

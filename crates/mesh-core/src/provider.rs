@@ -3,6 +3,8 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
+use crate::gemini;
+
 /// An upstream subscription provider.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -11,11 +13,13 @@ pub enum Provider {
     Codex,
     /// Anthropic Claude through a Claude Pro/Max subscription.
     Claude,
+    /// Google Gemini through a Gemini Code Assist login with Google.
+    Gemini,
 }
 
 impl Provider {
     /// All supported providers.
-    pub const ALL: [Self; 2] = [Self::Codex, Self::Claude];
+    pub const ALL: [Self; 3] = [Self::Codex, Self::Claude, Self::Gemini];
 
     /// The lowercase name used in paths, config, and storage.
     #[must_use]
@@ -23,6 +27,18 @@ impl Provider {
         match self {
             Self::Codex => "codex",
             Self::Claude => "claude",
+            Self::Gemini => "gemini",
+        }
+    }
+
+    /// Whether `segment` may be the first segment of a path below the
+    /// provider's upstream. A `:` there could read as a URL scheme, so it is
+    /// refused, except in Gemini's `v1internal:<method>`.
+    #[must_use]
+    pub fn allows_first_segment(self, segment: &str) -> bool {
+        match self {
+            Self::Codex | Self::Claude => !segment.contains(':'),
+            Self::Gemini => !segment.contains(':') || gemini::is_method_segment(segment),
         }
     }
 }
@@ -35,7 +51,7 @@ impl fmt::Display for Provider {
 
 /// Error returned when a string is not a known provider name.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("unknown provider {0:?} (expected \"codex\" or \"claude\")")]
+#[error("unknown provider {0:?} (expected \"codex\", \"claude\" or \"gemini\")")]
 pub struct ParseProviderError(String);
 
 impl FromStr for Provider {
@@ -58,6 +74,7 @@ mod tests {
         for provider in Provider::ALL {
             assert_eq!(provider.as_str().parse::<Provider>(), Ok(provider));
         }
-        assert!("gemini".parse::<Provider>().is_err());
+        assert!("Gemini".parse::<Provider>().is_err());
+        assert!("openai".parse::<Provider>().is_err());
     }
 }

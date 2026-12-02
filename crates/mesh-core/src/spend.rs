@@ -30,6 +30,12 @@ const CODEX: Weights = Weights {
     output: 8.0,
 };
 
+const GEMINI: Weights = Weights {
+    cache_read: 0.1,
+    cache_write: 1.0,
+    output: 6.0,
+};
+
 /// The price of a model relative to the provider's reference model, from
 /// the model family in its name. Unknown models count as the reference.
 fn model_factor(provider: Provider, model: Option<&str>) -> f64 {
@@ -38,7 +44,9 @@ fn model_factor(provider: Provider, model: Option<&str>) -> f64 {
         Provider::Claude if model.contains("opus") => 5.0 / 3.0,
         Provider::Claude if model.contains("haiku") => 1.0 / 3.0,
         Provider::Codex if model.contains("luna") || model.contains("mini") => 0.2,
-        Provider::Claude | Provider::Codex => 1.0,
+        Provider::Gemini if model.contains("flash-lite") => 0.05,
+        Provider::Gemini if model.contains("flash") => 0.25,
+        Provider::Claude | Provider::Codex | Provider::Gemini => 1.0,
     }
 }
 
@@ -48,6 +56,7 @@ pub fn spend(provider: Provider, model: Option<&str>, usage: &TokenUsage) -> f64
     let weights = match provider {
         Provider::Claude => &CLAUDE,
         Provider::Codex => &CODEX,
+        Provider::Gemini => &GEMINI,
     };
     let uncached = usage
         .input
@@ -102,6 +111,10 @@ mod tests {
         let sol = spend(Provider::Codex, Some("gpt-6.1-sol"), &tokens);
         assert!(sol > luna);
         assert!((spend(Provider::Codex, None, &tokens) - sol).abs() < 1e-9);
+        let pro = spend(Provider::Gemini, Some("gemini-3-pro-preview"), &tokens);
+        let flash = spend(Provider::Gemini, Some("gemini-3-flash-preview"), &tokens);
+        let lite = spend(Provider::Gemini, Some("gemini-2.5-flash-lite"), &tokens);
+        assert!(pro > flash && flash > lite);
     }
 
     #[test]

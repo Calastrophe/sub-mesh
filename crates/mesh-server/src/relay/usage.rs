@@ -3,15 +3,18 @@
 //!
 //! A [`Tally`] takes one JSON message at a time: a server-sent event's data
 //! or a WebSocket text frame. It parses a message only when the message
-//! carries a `"usage"` member or is an `error` event, so the many small
-//! content deltas cost one substring search each.
+//! carries a `"usage"` (Gemini: `"usageMetadata"`) member or is an `error`
+//! event, so the many small content deltas cost one substring search each.
 //!
 //! Codex reports its usage in the `response.completed` event, and in the
 //! `response.incomplete` and `response.failed` events when they have one.
 //! Claude starts a stream with `message_start`, which holds the input tokens,
 //! and ends it with `message_delta`, whose `output_tokens` is the total.
-//! A response counts once its usage is final. A response that ends early
+//! Their response counts once its usage is final; one that ends early
 //! counts for nothing, so the usage is always that of the responses counted.
+//! Gemini wraps every event, and its JSON answer, in `{"response": ...}`,
+//! whose `usageMetadata` is a running total: the last snapshot seen is the
+//! request's usage, so a Gemini response counts as soon as one is seen.
 
 use mesh_core::Provider;
 use mesh_core::api::TokenUsage;
@@ -45,22 +48,30 @@ impl Tally {
     /// Take one message: the data of a server-sent event or a WebSocket
     /// text frame. A message that is not JSON is ignored.
     pub(super) fn event(&mut self, text: &str) {
-        if !text.contains(r#""usage""#) && !text.contains(r#""error""#) {
+        if !text.contains(usage_key(self.provider)) && !text.contains(r#""error""#) {
             return;
         }
         match self.provider {
             Provider::Codex => self.codex_event(text),
             Provider::Claude => self.claude_event(text),
+            Provider::Gemini => self.gemini_event(text),
         }
     }
 
-    /// Take the end of a JSON body that is no event stream. Both providers
-    /// write the top-level `usage` near the end, so the last `"usage"`
-    /// member of the tail is the one.
+    /// Take the end of a JSON body that is no event stream. Every provider
+    /// writes its usage member near the end, so the last one in the tail is
+    /// the one.
     pub(super) fn document(&mut self, tail: &[u8]) {
+        let key = usage_key(self.provider).as_bytes();
         let usage = match self.provider {
-            Provider::Codex => last_usage::<CodexUsage>(tail).map(CodexUsage::tokens),
-            Provider::Claude => last_usage::<ClaudeUsage>(tail).map(ClaudeUsage::tokens),
+            Provider::Codex => last_usage::<CodexUsage>(tail, key).map(CodexUsage::tokens),
+            Provider::Claude => last_usage::<ClaudeUsage>(tail, key).map(ClaudeUsage::tokens),
+            Provider::Gemini => {
+                if let Some(usage) = last_usage::<GeminiUsage>(tail, key) {
+                    self.store_snapshot(usage.tokens());
+                }
+                return;
+            }
         };
         if let Some(usage) = usage {
             self.add(usage);
@@ -122,6 +133,23 @@ impl Tally {
         }
     }
 
+    fn gemini_event(&mut self, text: &str) {
+        let Ok(event) = serde_json::from_str::<GeminiEvent>(text) else {
+            return;
+        };
+        if let Some(usage) = event.response.and_then(|response| response.usage_metadata) {
+            self.store_snapshot(usage.tokens());
+        }
+        self.note_error(event.error.and_then(ErrorField::into_message));
+    }
+
+    /// Store a snapshot of the one response's running total, which
+    /// supersedes the last one.
+    fn store_snapshot(&mut self, usage: TokenUsage) {
+        self.responses = 1;
+        self.usage = usage;
+    }
+
     fn add(&mut self, usage: TokenUsage) {
         self.responses = self.responses.saturating_add(1);
         let total = &mut self.usage;
@@ -158,11 +186,18 @@ pub(super) fn error_message(body: &[u8]) -> Option<String> {
     (!message.is_empty()).then(|| clip(message, MAX_ERROR_CHARS))
 }
 
-/// The value of the last `"usage"` member in `tail`, when it parses as `T`.
-fn last_usage<T: DeserializeOwned>(tail: &[u8]) -> Option<T> {
-    const KEY: &[u8] = br#""usage""#;
-    let at = tail.windows(KEY.len()).rposition(|window| window == KEY)?;
-    let value = tail[at + KEY.len()..]
+/// The quoted name of the member that holds `provider`'s usage.
+fn usage_key(provider: Provider) -> &'static str {
+    match provider {
+        Provider::Codex | Provider::Claude => r#""usage""#,
+        Provider::Gemini => r#""usageMetadata""#,
+    }
+}
+
+/// The value of the last `key` member in `tail`, when it parses as `T`.
+fn last_usage<T: DeserializeOwned>(tail: &[u8], key: &[u8]) -> Option<T> {
+    let at = tail.windows(key.len()).rposition(|window| window == key)?;
+    let value = tail[at + key.len()..]
         .trim_ascii_start()
         .strip_prefix(b":")?;
     serde_json::Deserializer::from_slice(value)
@@ -188,8 +223,8 @@ impl ErrorField {
     }
 }
 
-/// The JSON of an error response. OpenAI and Anthropic use `error`; the
-/// ChatGPT backend also uses `detail`.
+/// The JSON of an error response. OpenAI, Anthropic, and Google use
+/// `error`; the ChatGPT backend also uses `detail`.
 #[derive(Deserialize)]
 struct ErrorBody {
     error: Option<ErrorField>,
@@ -287,6 +322,50 @@ impl ClaudeUsage {
             cache_write: written,
             output: self.output_tokens.unwrap_or(0),
             reasoning: 0,
+        }
+    }
+}
+
+/// A Gemini event or JSON answer: `{"response": {...}, "traceId": ...}`.
+#[derive(Deserialize)]
+struct GeminiEvent {
+    response: Option<GeminiResponse>,
+    error: Option<ErrorField>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GeminiResponse {
+    usage_metadata: Option<GeminiUsage>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GeminiUsage {
+    prompt_token_count: Option<u64>,
+    cached_content_token_count: Option<u64>,
+    tool_use_prompt_token_count: Option<u64>,
+    candidates_token_count: Option<u64>,
+    thoughts_token_count: Option<u64>,
+}
+
+impl GeminiUsage {
+    /// Gemini counts the cached tokens in `promptTokenCount`, and the tool
+    /// prompt and the thoughts apart from the prompt and the candidates.
+    fn tokens(self) -> TokenUsage {
+        let thoughts = self.thoughts_token_count.unwrap_or(0);
+        TokenUsage {
+            input: self
+                .prompt_token_count
+                .unwrap_or(0)
+                .saturating_add(self.tool_use_prompt_token_count.unwrap_or(0)),
+            cache_read: self.cached_content_token_count.unwrap_or(0),
+            cache_write: 0,
+            output: self
+                .candidates_token_count
+                .unwrap_or(0)
+                .saturating_add(thoughts),
+            reasoning: thoughts,
         }
     }
 }

@@ -5,7 +5,7 @@ use mesh_core::{ApiError, DenyReason, ModelAllowlist};
 use serde_json::{Value, json};
 
 use super::*;
-use crate::relay::ModelLists;
+use crate::relay::{Catalog, ModelLists};
 use crate::testing::state_with_lists;
 
 fn allowlist(patterns: &[&str]) -> ModelAllowlist {
@@ -26,15 +26,12 @@ fn claude(id: &str, models: Option<&[&str]>) -> AccountReport {
     }
 }
 
-fn list_path(provider: Provider, id: &str) -> String {
-    match provider {
-        Provider::Codex => format!("/relay/{id}/models"),
-        Provider::Claude => format!("/relay/{id}/v1/models"),
-    }
+fn list_path(catalog: Catalog, id: &str) -> String {
+    format!("/relay/{id}{}", catalog.path())
 }
 
-fn on_list(stub: &Stub, provider: Provider, id: &str, reply: Reply) {
-    stub.on(Method::GET, &list_path(provider, id), reply);
+fn on_list(stub: &Stub, catalog: Catalog, id: &str, reply: Reply) {
+    stub.on(Method::GET, &list_path(catalog, id), reply);
 }
 
 fn json_reply(body: String) -> Reply {
@@ -121,10 +118,10 @@ async fn codex_models_merge_by_slug_after_each_accounts_allowlist() {
     let stub = Stub::new();
     let first = "{ \"slug\":\"m1\",\n \"priority\": 2,\"base_instructions\":\"a\\nb\" }";
     let shared_a = r#"{"slug":"shared","from":"a"}"#;
-    on_list(&stub, Provider::Codex, "a", catalog(&[first, shared_a]));
+    on_list(&stub, Catalog::Codex, "a", catalog(&[first, shared_a]));
     on_list(
         &stub,
-        Provider::Codex,
+        Catalog::Codex,
         "b",
         catalog(&[
             r#"{"slug":"shared","from":"b"}"#,
@@ -183,13 +180,13 @@ async fn claude_models_merge_by_id_into_one_page() {
     let stub = Stub::new();
     on_list(
         &stub,
-        Provider::Claude,
+        Catalog::Claude,
         "a",
         page(&["claude-sonnet-4", "claude-shared"]),
     );
     on_list(
         &stub,
-        Provider::Claude,
+        Catalog::Claude,
         "b",
         page(&["claude-shared", "claude-haiku-4", "claude-opus-4"]),
     );
@@ -236,8 +233,8 @@ async fn claude_models_merge_by_id_into_one_page() {
 #[tokio::test]
 async fn a_list_that_every_allowlist_empties_is_still_an_answer() {
     let stub = Stub::new();
-    on_list(&stub, Provider::Codex, "a", slugs(&["m1"]));
-    on_list(&stub, Provider::Claude, "c", page(&["claude-a"]));
+    on_list(&stub, Catalog::Codex, "a", slugs(&["m1"]));
+    on_list(&stub, Catalog::Claude, "c", page(&["claude-a"]));
     let state = list_state(
         &stub,
         vec![codex("a", Some(&["other"])), claude("c", Some(&["other"]))],
@@ -260,14 +257,14 @@ async fn a_list_that_every_allowlist_empties_is_still_an_answer() {
 #[tokio::test]
 async fn the_etag_follows_the_content() {
     let stub = Stub::new();
-    on_list(&stub, Provider::Codex, "a", slugs(&["m1"]));
+    on_list(&stub, Catalog::Codex, "a", slugs(&["m1"]));
     let state = list_state(&stub, vec![codex("a", None)], ModelLists::default()).await;
     let addr = serve(state).await;
     let tag = |response: &reqwest::Response| response.headers()["etag"].clone();
     let one = get(addr, "/codex/models?client_version=1").await;
     let same = get(addr, "/codex/models?client_version=2").await;
     assert_eq!(tag(&one), tag(&same));
-    on_list(&stub, Provider::Codex, "a", slugs(&["m1", "m2"]));
+    on_list(&stub, Catalog::Codex, "a", slugs(&["m1", "m2"]));
     let more = get(addr, "/codex/models?client_version=3").await;
     assert_ne!(tag(&one), tag(&more));
 }
@@ -276,7 +273,7 @@ async fn the_etag_follows_the_content() {
 async fn only_online_admitting_accounts_are_asked() {
     let stub = Stub::new();
     for id in ["a", "b", "c", "d"] {
-        on_list(&stub, Provider::Codex, id, slugs(&[&format!("m-{id}")]));
+        on_list(&stub, Catalog::Codex, id, slugs(&[&format!("m-{id}")]));
     }
     let mut paused = codex("b", None);
     paused.paused = true;
@@ -309,25 +306,25 @@ async fn only_online_admitting_accounts_are_asked() {
     assert_eq!(slugs, ["m-a", "m-d"]);
     let paths: Vec<_> = stub.seen().into_iter().map(|seen| seen.path).collect();
     assert_eq!(paths.len(), 2);
-    assert!(paths.contains(&list_path(Provider::Codex, "a")));
-    assert!(paths.contains(&list_path(Provider::Codex, "d")));
+    assert!(paths.contains(&list_path(Catalog::Codex, "a")));
+    assert!(paths.contains(&list_path(Catalog::Codex, "d")));
     assert!(other.seen().is_empty(), "another provider is not asked");
 }
 
 #[tokio::test]
 async fn the_answers_that_arrive_in_time_are_merged() {
     let stub = Stub::new();
-    on_list(&stub, Provider::Codex, "a", Reply::status(500).body("boom"));
-    on_list(&stub, Provider::Codex, "b", slugs(&["m-b"]));
+    on_list(&stub, Catalog::Codex, "a", Reply::status(500).body("boom"));
+    on_list(&stub, Catalog::Codex, "b", slugs(&["m-b"]));
     on_list(
         &stub,
-        Provider::Codex,
+        Catalog::Codex,
         "c",
         slugs(&["m-c"]).delay(Duration::from_secs(5)),
     );
     on_list(
         &stub,
-        Provider::Codex,
+        Catalog::Codex,
         "d",
         Reply::status(200).body("<html>"),
     );
@@ -367,10 +364,10 @@ async fn the_answers_that_arrive_in_time_are_merged() {
 #[tokio::test]
 async fn no_answer_is_a_503_with_an_api_error_and_is_not_kept() {
     let stub = Stub::new();
-    on_list(&stub, Provider::Codex, "a", Reply::status(500));
+    on_list(&stub, Catalog::Codex, "a", Reply::status(500));
     on_list(
         &stub,
-        Provider::Codex,
+        Catalog::Codex,
         "b",
         Reply::status(200).body("not json"),
     );
@@ -382,7 +379,7 @@ async fn no_answer_is_a_503_with_an_api_error_and_is_not_kept() {
     let error: ApiError = response.json().await.unwrap();
     assert!(error.error.contains("no account"), "{}", error.error);
 
-    on_list(&stub, Provider::Codex, "a", slugs(&["m1"]));
+    on_list(&stub, Catalog::Codex, "a", slugs(&["m1"]));
     let response = get(addr, "/codex/models?client_version=1").await;
     assert_eq!(response.status(), 200);
 }
@@ -392,7 +389,7 @@ async fn late_answers_alone_are_a_503() {
     let stub = Stub::new();
     on_list(
         &stub,
-        Provider::Claude,
+        Catalog::Claude,
         "a",
         page(&["claude-a"]).delay(Duration::from_secs(5)),
     );
@@ -420,8 +417,8 @@ async fn without_an_account_the_list_is_a_503() {
 #[tokio::test]
 async fn a_merged_list_is_kept_per_provider_and_query() {
     let stub = Stub::new();
-    on_list(&stub, Provider::Codex, "a", slugs(&["m1"]));
-    on_list(&stub, Provider::Claude, "c", page(&["claude-a"]));
+    on_list(&stub, Catalog::Codex, "a", slugs(&["m1"]));
+    on_list(&stub, Catalog::Claude, "c", page(&["claude-a"]));
     let state = list_state(
         &stub,
         vec![codex("a", None), claude("c", None)],
@@ -429,7 +426,7 @@ async fn a_merged_list_is_kept_per_provider_and_query() {
     )
     .await;
     let addr = serve(state.clone()).await;
-    let calls = |provider, id| stub.calls(&list_path(provider, id));
+    let calls = |catalog, id| stub.calls(&list_path(catalog, id));
 
     let first = get(addr, "/codex/models?client_version=1").await;
     let etag = first.headers()["etag"].clone();
@@ -437,15 +434,15 @@ async fn a_merged_list_is_kept_per_provider_and_query() {
     let again = get(addr, "/codex/models?client_version=1").await;
     assert_eq!(again.headers()["etag"], etag);
     assert_eq!(again.text().await.unwrap(), body);
-    assert_eq!(calls(Provider::Codex, "a"), 1);
+    assert_eq!(calls(Catalog::Codex, "a"), 1);
 
     get(addr, "/codex/models?client_version=2").await;
     get(addr, "/codex/models").await;
-    assert_eq!(calls(Provider::Codex, "a"), 3);
+    assert_eq!(calls(Catalog::Codex, "a"), 3);
     get(addr, "/claude/v1/models?limit=1000").await;
     get(addr, "/claude/v1/models?limit=1000").await;
-    assert_eq!(calls(Provider::Claude, "c"), 1);
-    assert_eq!(calls(Provider::Codex, "a"), 3);
+    assert_eq!(calls(Catalog::Claude, "c"), 1);
+    assert_eq!(calls(Catalog::Codex, "a"), 3);
 
     let records = logged(&state, 6).await;
     assert_eq!(records.len(), 6);
@@ -460,22 +457,22 @@ async fn a_merged_list_is_kept_per_provider_and_query() {
 #[tokio::test]
 async fn a_kept_list_expires() {
     let stub = Stub::new();
-    on_list(&stub, Provider::Codex, "a", slugs(&["m1"]));
+    on_list(&stub, Catalog::Codex, "a", slugs(&["m1"]));
     let lists = ModelLists::new(Duration::from_secs(2), Duration::from_millis(150));
     let state = list_state(&stub, vec![codex("a", None)], lists).await;
     let addr = serve(state).await;
     get(addr, "/codex/models?client_version=1").await;
     get(addr, "/codex/models?client_version=1").await;
-    assert_eq!(stub.calls(&list_path(Provider::Codex, "a")), 1);
+    assert_eq!(stub.calls(&list_path(Catalog::Codex, "a")), 1);
     tokio::time::sleep(Duration::from_millis(250)).await;
     get(addr, "/codex/models?client_version=1").await;
-    assert_eq!(stub.calls(&list_path(Provider::Codex, "a")), 2);
+    assert_eq!(stub.calls(&list_path(Catalog::Codex, "a")), 2);
 }
 
 #[tokio::test]
 async fn a_changed_allowlist_makes_a_kept_list_stale() {
     let stub = Stub::new();
-    on_list(&stub, Provider::Codex, "a", slugs(&["m1", "m2"]));
+    on_list(&stub, Catalog::Codex, "a", slugs(&["m1", "m2"]));
     let state = list_state(&stub, vec![codex("a", None)], ModelLists::default()).await;
     let addr = serve(state.clone()).await;
     let slugs_of = |value: Value| -> Vec<String> {
@@ -502,12 +499,12 @@ async fn a_changed_allowlist_makes_a_kept_list_stale() {
         slugs_of(get(addr, path).await.json().await.unwrap()),
         ["m2"]
     );
-    assert_eq!(stub.calls(&list_path(Provider::Codex, "a")), 2);
+    assert_eq!(stub.calls(&list_path(Catalog::Codex, "a")), 2);
     assert_eq!(
         slugs_of(get(addr, path).await.json().await.unwrap()),
         ["m2"]
     );
-    assert_eq!(stub.calls(&list_path(Provider::Codex, "a")), 2);
+    assert_eq!(stub.calls(&list_path(Catalog::Codex, "a")), 2);
 }
 
 #[tokio::test]
@@ -537,7 +534,7 @@ async fn methods_and_subpaths_outside_the_model_list_endpoint_are_rejected() {
 #[tokio::test]
 async fn a_peer_outside_the_consumer_policy_cannot_list_models() {
     let stub = Stub::new();
-    on_list(&stub, Provider::Codex, "a", slugs(&["m1"]));
+    on_list(&stub, Catalog::Codex, "a", slugs(&["m1"]));
     let state = state_with_lists(
         Config {
             web_dir: None,
@@ -643,6 +640,11 @@ async fn expect_not_found(response: reqwest::Response, provider: Provider, model
             assert_eq!(body["error"]["type"], "not_found_error");
             &body["error"]["message"]
         }
+        Provider::Gemini => {
+            assert_eq!(body["error"]["code"], 404);
+            assert_eq!(body["error"]["status"], "NOT_FOUND");
+            &body["error"]["message"]
+        }
     };
     assert!(message.as_str().unwrap().contains(model), "{message}");
 }
@@ -681,6 +683,33 @@ async fn a_model_no_account_allows_is_a_404_before_any_daemon_is_tried() {
     assert!(records.iter().all(|record| {
         record.status == 404 && record.attempts == 0 && record.account_id.is_none()
     }));
+}
+
+#[tokio::test]
+async fn only_a_gemini_generate_call_is_routed_by_its_model() {
+    let stub = Stub::new();
+    stub.on(
+        Method::POST,
+        "/relay/g/v1internal:loadCodeAssist",
+        Reply::status(200).body("{}"),
+    );
+    let gemini = AccountReport {
+        provider: Provider::Gemini,
+        ..codex("g", Some(&["gemini-3-*"]))
+    };
+    let addr = serve(relay_state(stub.router(), vec![gemini]).await).await;
+    let post = |method: &str| {
+        reqwest::Client::new()
+            .post(format!("http://{addr}/gemini/v1internal:{method}"))
+            .header("content-type", "application/json")
+            .body(r#"{"model":"gemini-2.5-pro","request":{}}"#)
+            .send()
+    };
+    let response = post("generateContent").await.unwrap();
+    expect_not_found(response, Provider::Gemini, "gemini-2.5-pro").await;
+    assert!(stub.seen().is_empty());
+    assert_eq!(post("loadCodeAssist").await.unwrap().status(), 200);
+    assert_eq!(stub.calls("/relay/g/v1internal:loadCodeAssist"), 1);
 }
 
 #[tokio::test]

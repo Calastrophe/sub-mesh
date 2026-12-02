@@ -5,12 +5,14 @@
 //!
 //! 1. A session header, preferring the provider's own client (see [`from_headers`]).
 //! 2. The request body: Claude's `metadata.user_id`, which embeds the
-//!    session id, or Codex's `prompt_cache_key`.
+//!    session id, Codex's `prompt_cache_key`, or Gemini's
+//!    `request.session_id`.
 //!
 //! Claude can request an hour with `cache_control`. Codex supplies a lifetime in
 //! `prompt_cache_options.ttl` or the Responses API's `prompt_cache_retention`.
+//! Gemini always gets the default.
 //!
-//! The same parse reads the model: both providers take it from the top-level
+//! The same parse reads the model: every provider takes it from the top-level
 //! `model` field, and the relay sends the request only to accounts that may
 //! serve it.
 //!
@@ -69,32 +71,38 @@ pub struct BodyHints {
     /// How long the body asks the provider to keep the cache, when it asks
     /// for more than the default.
     pub ttl: Option<TimeDelta>,
-    /// The model the request asks for, which both providers take from the
+    /// The model the request asks for, which every provider takes from the
     /// top-level `model` field.
     pub model: Option<String>,
 }
 
 /// The first usable session header, preferring the provider's own client.
 pub fn from_headers(provider: Provider, headers: &HeaderMap) -> Option<String> {
-    let names = match provider {
-        Provider::Claude => [
+    let names: &[&str] = match provider {
+        Provider::Claude => &[
             "x-claude-code-session-id",
             "session-id",
             "session_id",
             "x-session-id",
             "conversation_id",
         ],
-        Provider::Codex => [
+        Provider::Codex => &[
             "session-id",
             "session_id",
             "x-session-id",
             "conversation_id",
             "x-claude-code-session-id",
+        ],
+        Provider::Gemini => &[
+            "session-id",
+            "session_id",
+            "x-session-id",
+            "conversation_id",
         ],
     };
-    names.into_iter().find_map(|name| {
+    names.iter().find_map(|name| {
         headers
-            .get(name)
+            .get(*name)
             .and_then(|value| value.to_str().ok())
             .and_then(usable)
     })
@@ -136,6 +144,7 @@ fn large_body_hints(provider: Provider, body: &[u8]) -> BodyHints {
             serde_json::from_slice(body).map(|probe: LargeClaudeProbe| probe.hints())
         }
         Provider::Codex => serde_json::from_slice(body).map(|probe: CodexProbe| probe.hints()),
+        Provider::Gemini => serde_json::from_slice(body).map(|probe: GeminiProbe| probe.hints()),
     }
     .unwrap_or_default()
 }
@@ -147,6 +156,7 @@ fn small_body_hints(provider: Provider, headers: &HeaderMap, body: &[u8]) -> Bod
     match provider {
         Provider::Claude => serde_json::from_slice(body).map(|probe: ClaudeProbe| probe.hints()),
         Provider::Codex => serde_json::from_slice(body).map(|probe: CodexProbe| probe.hints()),
+        Provider::Gemini => serde_json::from_slice(body).map(|probe: GeminiProbe| probe.hints()),
     }
     .unwrap_or_default()
 }
@@ -287,6 +297,39 @@ impl CodexProbe<'_> {
         BodyHints {
             session: self.prompt_cache_key.and_then(encoded_key),
             ttl,
+            model: self.model.and_then(encoded_model),
+        }
+    }
+}
+
+/// The fields of a Gemini Code Assist request that matter. The inner
+/// `request` stays raw, so that only its `session_id` is ever built.
+#[derive(Deserialize)]
+struct GeminiProbe<'a> {
+    #[serde(borrow)]
+    model: Option<&'a RawValue>,
+    #[serde(borrow)]
+    request: Option<&'a RawValue>,
+}
+
+impl GeminiProbe<'_> {
+    fn hints(self) -> BodyHints {
+        #[derive(Deserialize)]
+        struct Request<'a> {
+            #[serde(borrow)]
+            session_id: Option<&'a RawValue>,
+        }
+
+        let session = self
+            .request
+            .map(RawValue::get)
+            .filter(|request| request.starts_with('{'))
+            .and_then(|request| serde_json::from_str::<Request>(request).ok())
+            .and_then(|request| request.session_id)
+            .and_then(encoded_key);
+        BodyHints {
+            session,
+            ttl: None,
             model: self.model.and_then(encoded_model),
         }
     }

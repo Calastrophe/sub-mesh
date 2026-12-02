@@ -48,6 +48,25 @@ fn claude_503_body_shape() {
 }
 
 #[test]
+fn gemini_refusals_use_googles_error_envelope() {
+    assert_eq!(
+        refusal_body(Provider::Gemini, "mesh: no account has headroom"),
+        json!({"error": {"code": 503, "message": "mesh: no account has headroom", "status": "UNAVAILABLE"}})
+    );
+    assert_eq!(
+        model_not_found_body(Provider::Gemini, Some("gemini-9")),
+        json!({"error": {"code": 404, "message": "mesh: no account may serve the model gemini-9", "status": "NOT_FOUND"}})
+    );
+}
+
+#[test]
+fn a_gemini_429_never_rests_the_account() {
+    for pairs in [&[][..], &[("retry-after", "30")][..]] {
+        assert_eq!(limited_cooldown(Provider::Gemini, &headers(pairs)), None);
+    }
+}
+
+#[test]
 fn codex_503_body_shape() {
     let body = refusal_body(Provider::Codex, "mesh: no account has headroom");
     assert_eq!(
@@ -117,13 +136,33 @@ fn relay_paths_must_not_escape_the_relay_route() {
         "//other-host/v1",
         "/scheme:relative",
     ] {
-        assert!(!valid_relay_path(path), "{path:?}");
+        for provider in Provider::ALL {
+            assert!(!valid_relay_path(provider, path), "{provider}: {path:?}");
+        }
     }
-    assert!(valid_relay_path("/v1/data%20item"));
+    for provider in Provider::ALL {
+        assert!(valid_relay_path(provider, "/v1/data%20item"));
+    }
     assert_eq!(
         relay_target(&candidate(), "/v1/data%20item", Some("q=a%2Bb")),
         "/relay/claude-ab12/v1/data%20item?q=a%2Bb"
     );
+}
+
+#[test]
+fn only_a_gemini_relay_path_may_name_a_custom_method() {
+    let path = "/v1internal:streamGenerateContent";
+    assert!(valid_relay_path(Provider::Gemini, path));
+    assert!(!valid_relay_path(Provider::Codex, path));
+    assert!(!valid_relay_path(Provider::Claude, path));
+    for path in [
+        "/http:evil.example",
+        "/evil.example:443/x",
+        "/v1internal:a:b",
+        "/v1internal:",
+    ] {
+        assert!(!valid_relay_path(Provider::Gemini, path), "{path:?}");
+    }
 }
 
 #[test]
@@ -159,6 +198,84 @@ fn only_supported_provider_endpoints_and_methods_are_relayed() {
         (Provider::Codex, Method::POST, "/v1/realtime", false, false),
         (Provider::Codex, Method::POST, "/videos", false, false),
         (Provider::Codex, Method::POST, "/v1/tunnel", false, false),
+        (
+            Provider::Gemini,
+            Method::POST,
+            "/v1internal:streamGenerateContent",
+            false,
+            true,
+        ),
+        (
+            Provider::Gemini,
+            Method::POST,
+            "/v1internal:generateContent",
+            false,
+            true,
+        ),
+        (
+            Provider::Gemini,
+            Method::POST,
+            "/v1internal:loadCodeAssist",
+            false,
+            true,
+        ),
+        (
+            Provider::Gemini,
+            Method::POST,
+            "/v1internal:recordCodeAssistMetrics",
+            false,
+            true,
+        ),
+        (
+            Provider::Gemini,
+            Method::GET,
+            "/v1internal:getCodeAssistGlobalUserSetting",
+            false,
+            true,
+        ),
+        (
+            Provider::Gemini,
+            Method::GET,
+            "/v1internal:streamGenerateContent",
+            true,
+            false,
+        ),
+        (
+            Provider::Gemini,
+            Method::GET,
+            "/v1internal:generateContent",
+            false,
+            false,
+        ),
+        (
+            Provider::Gemini,
+            Method::POST,
+            "/v1internal:onboardUser",
+            false,
+            false,
+        ),
+        (
+            Provider::Gemini,
+            Method::POST,
+            "/v1internal:setCodeAssistGlobalUserSetting",
+            false,
+            false,
+        ),
+        (
+            Provider::Gemini,
+            Method::GET,
+            "/v1internal/operations/op-1",
+            false,
+            false,
+        ),
+        (Provider::Gemini, Method::POST, "/v1/messages", false, false),
+        (
+            Provider::Claude,
+            Method::POST,
+            "/v1internal:generateContent",
+            false,
+            false,
+        ),
     ] {
         assert_eq!(
             valid_endpoint(provider, &method, path, websocket),
