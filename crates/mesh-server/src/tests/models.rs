@@ -640,7 +640,7 @@ async fn expect_not_found(response: reqwest::Response, provider: Provider, model
             assert_eq!(body["error"]["type"], "not_found_error");
             &body["error"]["message"]
         }
-        Provider::Gemini => {
+        Provider::Gemini | Provider::Antigravity => {
             assert_eq!(body["error"]["code"], 404);
             assert_eq!(body["error"]["status"], "NOT_FOUND");
             &body["error"]["message"]
@@ -930,4 +930,42 @@ async fn a_model_that_is_not_a_string_does_not_stop_a_request() {
         .await
         .unwrap();
     assert_eq!(response.text().await.unwrap(), "served");
+}
+
+#[tokio::test]
+async fn an_antigravity_call_is_routed_by_the_model_in_its_path() {
+    let stub = Stub::new();
+    stub.on(
+        Method::POST,
+        "/relay/ag/v1beta/models/gemini-3-flash:generateContent",
+        Reply::status(200).body("{}"),
+    );
+    stub.on(
+        Method::GET,
+        "/relay/ag/v1beta/models",
+        Reply::status(200).body("{}"),
+    );
+    let antigravity = AccountReport {
+        provider: Provider::Antigravity,
+        ..codex("ag", Some(&["gemini-3-*"]))
+    };
+    let addr = serve(relay_state(stub.router(), vec![antigravity]).await).await;
+    let post = |model: &str| {
+        reqwest::Client::new()
+            .post(format!(
+                "http://{addr}/antigravity/v1beta/models/{model}:generateContent"
+            ))
+            .header("content-type", "application/json")
+            .body(r#"{"model":"gemini-3-flash","contents":[]}"#)
+            .send()
+    };
+    let response = post("claude-sonnet-4-5").await.unwrap();
+    expect_not_found(response, Provider::Antigravity, "claude-sonnet-4-5").await;
+    assert!(stub.seen().is_empty());
+    assert_eq!(post("gemini-3-flash").await.unwrap().status(), 200);
+    let list = reqwest::get(format!("http://{addr}/antigravity/v1beta/models"))
+        .await
+        .unwrap();
+    assert_eq!(list.status(), 200);
+    assert_eq!(stub.seen().len(), 2);
 }

@@ -15,7 +15,15 @@ use crate::AppState;
 
 /// The first path segments that belong to the server's own routes. An
 /// unknown path below one of them is a plain `404`, not the dashboard.
-const RESERVED: [&str; 6] = ["api", "claude", "codex", "gemini", "mesh", "healthz"];
+const RESERVED: [&str; 7] = [
+    "api",
+    "claude",
+    "codex",
+    "gemini",
+    "antigravity",
+    "mesh",
+    "healthz",
+];
 
 /// The routes for the dashboard in `web_dir`, or a note at `/` when there is
 /// none. Add them last: routes that exist elsewhere in the router win.
@@ -61,6 +69,7 @@ mod tests {
             "/claude/v1/x",
             "/codex",
             "/gemini/v1internal:generateContent",
+            "/antigravity/v1beta/models",
             "/mesh/v1/status",
         ] {
             assert!(is_reserved(path), "{path}");

@@ -15,6 +15,8 @@
 //! Gemini wraps every event, and its JSON answer, in `{"response": ...}`,
 //! whose `usageMetadata` is a running total: the last snapshot seen is the
 //! request's usage, so a Gemini response counts as soon as one is seen.
+//! The daemon unwraps Antigravity's, which are the Gemini API's, so their
+//! `usageMetadata` is at the top level.
 
 use mesh_core::Provider;
 use mesh_core::api::TokenUsage;
@@ -54,7 +56,7 @@ impl Tally {
         match self.provider {
             Provider::Codex => self.codex_event(text),
             Provider::Claude => self.claude_event(text),
-            Provider::Gemini => self.gemini_event(text),
+            Provider::Gemini | Provider::Antigravity => self.gemini_event(text),
         }
     }
 
@@ -66,7 +68,7 @@ impl Tally {
         let usage = match self.provider {
             Provider::Codex => last_usage::<CodexUsage>(tail, key).map(CodexUsage::tokens),
             Provider::Claude => last_usage::<ClaudeUsage>(tail, key).map(ClaudeUsage::tokens),
-            Provider::Gemini => {
+            Provider::Gemini | Provider::Antigravity => {
                 if let Some(usage) = last_usage::<GeminiUsage>(tail, key) {
                     self.store_snapshot(usage.tokens());
                 }
@@ -137,7 +139,11 @@ impl Tally {
         let Ok(event) = serde_json::from_str::<GeminiEvent>(text) else {
             return;
         };
-        if let Some(usage) = event.response.and_then(|response| response.usage_metadata) {
+        let usage = event
+            .response
+            .and_then(|response| response.usage_metadata)
+            .or(event.usage_metadata);
+        if let Some(usage) = usage {
             self.store_snapshot(usage.tokens());
         }
         self.note_error(event.error.and_then(ErrorField::into_message));
@@ -190,7 +196,7 @@ pub(super) fn error_message(body: &[u8]) -> Option<String> {
 fn usage_key(provider: Provider) -> &'static str {
     match provider {
         Provider::Codex | Provider::Claude => r#""usage""#,
-        Provider::Gemini => r#""usageMetadata""#,
+        Provider::Gemini | Provider::Antigravity => r#""usageMetadata""#,
     }
 }
 
@@ -326,10 +332,13 @@ impl ClaudeUsage {
     }
 }
 
-/// A Gemini event or JSON answer: `{"response": {...}, "traceId": ...}`.
+/// A Gemini event or JSON answer: `{"response": {...}, "traceId": ...}`,
+/// or Antigravity's unwrapped one.
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct GeminiEvent {
     response: Option<GeminiResponse>,
+    usage_metadata: Option<GeminiUsage>,
     error: Option<ErrorField>,
 }
 

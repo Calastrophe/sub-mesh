@@ -12,7 +12,7 @@ use url::Url;
 use self::callback::CallbackServer;
 use self::pkce::Pkce;
 use crate::oauth::{self, CodeExchange};
-use crate::{Endpoints, LoginOptions, ProviderError, StoredAccount, gemini};
+use crate::{Endpoints, LoginOptions, ProviderError, StoredAccount, antigravity, gemini};
 
 mod callback;
 mod pkce;
@@ -165,6 +165,25 @@ impl<'endpoints> LoginFlow<'endpoints> {
                 };
                 let project =
                     gemini::discover_project(client, self.endpoints, &credentials, setup).await?;
+                credentials.gemini_project_id = Some(project);
+            }
+            Provider::Antigravity => {
+                let from_env;
+                let setup = match &self.gemini_setup {
+                    Some(setup) => setup,
+                    None => {
+                        let (poll_interval, poll_attempts) = antigravity::ONBOARD_POLL;
+                        from_env = gemini::Setup {
+                            poll_interval,
+                            poll_attempts,
+                            ..gemini::Setup::from_env()
+                        };
+                        &from_env
+                    }
+                };
+                let project =
+                    antigravity::discover_project(client, self.endpoints, &credentials, setup)
+                        .await?;
                 credentials.gemini_project_id = Some(project);
             }
         }

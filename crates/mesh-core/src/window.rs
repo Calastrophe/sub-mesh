@@ -2,11 +2,12 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 /// One usage window reported by a provider: Claude's `five_hour` or
-/// `seven_day`, Codex's `primary` or `secondary`, or Gemini's `daily`.
+/// `seven_day`, Codex's `primary` or `secondary`, Gemini's `daily`, or
+/// Antigravity's `five_hour` or `weekly`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Window {
     /// Stable provider-specific id: `"five_hour"`, `"seven_day"`,
-    /// `"primary"`, `"secondary"`, or `"daily"`.
+    /// `"primary"`, `"secondary"`, `"daily"`, or `"weekly"`.
     pub id: String,
     /// Length of the window in minutes, when known.
     pub duration_minutes: Option<u32>,

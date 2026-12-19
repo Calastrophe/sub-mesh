@@ -241,7 +241,7 @@ const DAY_MINUTES: u32 = 24 * 60;
 /// daily quota.
 pub fn weekly_name(provider: Provider) -> &'static str {
     match provider {
-        Provider::Codex | Provider::Claude => "Weekly",
+        Provider::Codex | Provider::Claude | Provider::Antigravity => "Weekly",
         Provider::Gemini => "Daily",
     }
 }

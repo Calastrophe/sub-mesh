@@ -13,6 +13,8 @@ static CODEX_UPSTREAM: LazyLock<Url> =
 static CLAUDE_UPSTREAM: LazyLock<Url> = LazyLock::new(|| parse("https://api.anthropic.com/"));
 static GEMINI_UPSTREAM: LazyLock<Url> =
     LazyLock::new(|| parse("https://cloudcode-pa.googleapis.com/"));
+static ANTIGRAVITY_UPSTREAM: LazyLock<Url> =
+    LazyLock::new(|| parse("https://daily-cloudcode-pa.googleapis.com/"));
 
 fn parse(url: &str) -> Url {
     Url::parse(url).expect("built-in URL is valid")
@@ -24,6 +26,7 @@ pub(crate) fn upstream_base(provider: Provider) -> &'static Url {
         Provider::Codex => &CODEX_UPSTREAM,
         Provider::Claude => &CLAUDE_UPSTREAM,
         Provider::Gemini => &GEMINI_UPSTREAM,
+        Provider::Antigravity => &ANTIGRAVITY_UPSTREAM,
     }
 }
 
@@ -42,10 +45,11 @@ pub struct Endpoints {
     /// Usage endpoint polled by `poll_usage`.
     pub usage_url: Url,
     /// Base that consumer paths are joined onto. See [`crate::upstream_base`].
-    /// Gemini login also finds the account's project under it.
+    /// Gemini and Antigravity login also find the account's project under it.
     pub upstream_base: Url,
-    /// Port of the local login callback server. Codex and Claude only allow
-    /// their fixed port; `0` picks any free port (Gemini, tests).
+    /// Port of the local login callback server. Codex, Claude, and
+    /// Antigravity only allow their fixed port; `0` picks any free port
+    /// (Gemini, tests).
     pub callback_port: u16,
 }
 
@@ -70,6 +74,12 @@ impl Endpoints {
                 "https://oauth2.googleapis.com/token",
                 "https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuota",
                 0,
+            ),
+            Provider::Antigravity => (
+                "https://accounts.google.com/o/oauth2/v2/auth",
+                "https://oauth2.googleapis.com/token",
+                "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary",
+                51121,
             ),
         };
         Endpoints {

@@ -124,7 +124,7 @@ const fn usage_spec(
     }
 }
 
-const USAGE_SPECS: [UsageSpec; 19] = [
+const USAGE_SPECS: [UsageSpec; 21] = [
     usage_spec("claude-3f9a01", ME, "claude-opus-5-5", 410, 93, 12, 1),
     usage_spec("claude-3f9a01", ME, "claude-sonnet-5-5", 980, 91, 4, 1),
     usage_spec("claude-3f9a01", BOB, "claude-opus-5-5", 140, 88, 95, 24),
@@ -143,6 +143,24 @@ const USAGE_SPECS: [UsageSpec; 19] = [
     usage_spec("codex-1a2b3c", CAROL, "gpt-6.1-sol", 40, 60, 1800, 168),
     usage_spec("gemini-2c4e6a", ME, "gemini-3-pro-preview", 120, 40, 33, 5),
     usage_spec("gemini-2c4e6a", ME, "gemini-3-flash-preview", 380, 35, 8, 5),
+    usage_spec(
+        "antigravity-5d1f3b",
+        ME,
+        "gemini-3-pro-high",
+        140,
+        45,
+        21,
+        5,
+    ),
+    usage_spec(
+        "antigravity-5d1f3b",
+        BOB,
+        "claude-sonnet-4-5",
+        90,
+        60,
+        75,
+        24,
+    ),
     usage_spec(
         "gemini-2c4e6a",
         CAROL,
@@ -172,6 +190,8 @@ fn usage_row(index: usize, spec: &UsageSpec, hours: u32, now: DateTime<Utc>) -> 
         Provider::Claude
     } else if spec.account.starts_with("gemini") {
         Provider::Gemini
+    } else if spec.account.starts_with("antigravity") {
+        Provider::Antigravity
     } else {
         Provider::Codex
     };
@@ -192,7 +212,7 @@ fn usage_row(index: usize, spec: &UsageSpec, hours: u32, now: DateTime<Utc>) -> 
         output,
         reasoning: match provider {
             Provider::Codex => output * 38 / 100,
-            Provider::Gemini => output * 25 / 100,
+            Provider::Gemini | Provider::Antigravity => output * 25 / 100,
             Provider::Claude => 0,
         },
     };
@@ -313,6 +333,7 @@ fn log_entry(index: i64, now: DateTime<Utc>, subs: &[Subscription]) -> LogEntry 
         1 | 4 | 5 | 7 => Provider::Claude,
         0 | 2 | 3 | 9 => Provider::Codex,
         6 | 13 => Provider::Gemini,
+        8 | 11 => Provider::Antigravity,
         _ if claude_share => Provider::Claude,
         _ => Provider::Codex,
     };
@@ -345,6 +366,11 @@ fn log_entry(index: i64, now: DateTime<Utc>, subs: &[Subscription]) -> LogEntry 
             "v1internal:streamGenerateContent",
             "GeminiCLI/0.21.0/gemini-3-pro-preview (linux; x64)",
             &GEMINI_MODELS[..3],
+        ),
+        Provider::Antigravity => (
+            "v1beta/models/gemini-3-pro-high:streamGenerateContent",
+            "antigravity/cli/1.5.21 (aidev_client; os_type=linux; arch=amd64; auth_method=gateway)",
+            &ANTIGRAVITY_MODELS[..3],
         ),
     };
     let mut entry = LogEntry {
@@ -452,7 +478,7 @@ fn log_entry(index: i64, now: DateTime<Utc>, subs: &[Subscription]) -> LogEntry 
             entry.usage = Some(rng.codex_usage(1));
             entry.duration_ms = Some(entry.latency_ms + 500 + rng.below(20_000));
         }
-        (_, Provider::Gemini, _) => {
+        (_, Provider::Gemini | Provider::Antigravity, _) => {
             entry.session = Some(rng.session());
             entry.usage = Some(rng.gemini_usage());
             entry.duration_ms = Some(entry.latency_ms + 300 + rng.below(15_000));
@@ -540,6 +566,12 @@ const GEMINI_MODELS: [&str; 3] = [
     "gemini-3-flash-preview",
     "gemini-2.5-flash-lite",
 ];
+const ANTIGRAVITY_MODELS: [&str; 4] = [
+    "gemini-3-pro-high",
+    "gemini-3-flash",
+    "claude-sonnet-4-5",
+    "claude-opus-4-5-thinking",
+];
 const CODEX_MODELS: [&str; 4] = [
     "gpt-6.2-sol",
     "gpt-6.1-sol",
@@ -586,6 +618,7 @@ fn sample(now: DateTime<Utc>) -> Overview {
                 Provider::Codex => &CODEX_MODELS,
                 // Gemini Code Assist lists no models.
                 Provider::Gemini => &[],
+                Provider::Antigravity => &ANTIGRAVITY_MODELS,
             }),
             windows,
             admission: Admission::Admit { headroom: 1.0 },
@@ -610,6 +643,9 @@ fn sample(now: DateTime<Utc>) -> Overview {
     };
     let gemini = |id, label, owner, node, windows| {
         subscription(id, Provider::Gemini, label, owner, node, windows)
+    };
+    let antigravity = |id, label, owner, node, windows| {
+        subscription(id, Provider::Antigravity, label, owner, node, windows)
     };
     let codex_windows =
         |week: (f64, Duration)| vec![window("primary", WEEK, week.0, Some(week.1), now)];
@@ -705,6 +741,16 @@ fn sample(now: DateTime<Utc>) -> Overview {
             "bb-1",
             vec![window("daily", DAY, 0.27, Some(h(9)), now)],
         ),
+        antigravity(
+            "antigravity-5d1f3b",
+            "agy-me@gmail.com",
+            ME,
+            "bb-1",
+            vec![
+                window("five_hour", FIVE_HOURS, 0.18, Some(h(3)), now),
+                window("weekly", WEEK, 0.33, Some(h(96)), now),
+            ],
+        ),
     ];
     for sub in &mut subscriptions {
         sub.requests_last_hour = u64::from(sub.in_flight) * 9 + 3;
@@ -769,6 +815,7 @@ mod tests {
         assert!(subs.iter().any(|s| s.provider == Provider::Claude));
         assert!(subs.iter().any(|s| s.provider == Provider::Codex));
         assert!(subs.iter().any(|s| s.provider == Provider::Gemini));
+        assert!(subs.iter().any(|s| s.provider == Provider::Antigravity));
         assert!(subs.iter().any(|s| s.can_manage) && subs.iter().any(|s| !s.can_manage));
         assert!(subs.iter().any(|s| !s.online));
         assert!(subs.iter().any(|s| s.paused));
@@ -881,6 +928,9 @@ mod tests {
             &|e| e.provider == Provider::Codex && e.transport == Transport::Http
         ));
         assert!(has(&|e| e.provider == Provider::Gemini && e.usage.is_some()));
+        assert!(has(
+            &|e| e.provider == Provider::Antigravity && e.usage.is_some()
+        ));
         assert!(has(&|e| e.usage.is_some_and(|u| u.reasoning > 0)));
         assert!(has(&|e| e.usage.is_some_and(|u| u.cache_write > 0)));
     }

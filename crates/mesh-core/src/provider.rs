@@ -15,11 +15,13 @@ pub enum Provider {
     Claude,
     /// Google Gemini through a Gemini Code Assist login with Google.
     Gemini,
+    /// Google Antigravity through an Antigravity login with Google.
+    Antigravity,
 }
 
 impl Provider {
     /// All supported providers.
-    pub const ALL: [Self; 3] = [Self::Codex, Self::Claude, Self::Gemini];
+    pub const ALL: [Self; 4] = [Self::Codex, Self::Claude, Self::Gemini, Self::Antigravity];
 
     /// The lowercase name used in paths, config, and storage.
     #[must_use]
@@ -28,17 +30,21 @@ impl Provider {
             Self::Codex => "codex",
             Self::Claude => "claude",
             Self::Gemini => "gemini",
+            Self::Antigravity => "antigravity",
         }
     }
 
     /// Whether `segment` may be the first segment of a path below the
     /// provider's upstream. A `:` there could read as a URL scheme, so it is
-    /// refused, except in Gemini's `v1internal:<method>`.
+    /// refused, except in the `v1internal:<method>` of Gemini and of the
+    /// Cloud Code requests the daemon makes for Antigravity.
     #[must_use]
     pub fn allows_first_segment(self, segment: &str) -> bool {
         match self {
             Self::Codex | Self::Claude => !segment.contains(':'),
-            Self::Gemini => !segment.contains(':') || gemini::is_method_segment(segment),
+            Self::Gemini | Self::Antigravity => {
+                !segment.contains(':') || gemini::is_method_segment(segment)
+            }
         }
     }
 }
@@ -51,7 +57,7 @@ impl fmt::Display for Provider {
 
 /// Error returned when a string is not a known provider name.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("unknown provider {0:?} (expected \"codex\", \"claude\" or \"gemini\")")]
+#[error("unknown provider {0:?} (expected \"codex\", \"claude\", \"gemini\" or \"antigravity\")")]
 pub struct ParseProviderError(String);
 
 impl FromStr for Provider {

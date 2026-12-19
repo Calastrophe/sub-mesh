@@ -652,9 +652,22 @@ fn one_parse_gives_the_model_with_the_key_and_the_retention() {
     );
 }
 
+/// The providers whose request bodies name a model and a session.
+/// Antigravity's Gemini API body names neither.
+const BODY_PROVIDERS: [Provider; 3] = [Provider::Codex, Provider::Claude, Provider::Gemini];
+
+#[test]
+fn an_antigravity_body_says_nothing() {
+    let body = r#"{"model":"gemini-3-flash","request":{"session_id":"s"},"prompt_cache_key":"k"}"#;
+    assert_eq!(
+        small_body_hints(Provider::Antigravity, &json_headers(), body.as_bytes()),
+        BodyHints::default()
+    );
+}
+
 #[test]
 fn the_model_is_kept_as_the_request_has_it() {
-    for provider in Provider::ALL {
+    for provider in BODY_PROVIDERS {
         assert_eq!(
             model(provider, r#"{"model":"Claude-Sonnet-4"}"#).as_deref(),
             Some("Claude-Sonnet-4")
@@ -676,7 +689,7 @@ fn a_model_that_is_not_a_model_id_says_nothing_and_hides_nothing() {
     let long = "m".repeat(MAX_MODEL_BYTES + 1);
     let escaped_long = "\\u006d".repeat(MAX_MODEL_BYTES + 1);
     let longest = "m".repeat(MAX_MODEL_BYTES);
-    for provider in Provider::ALL {
+    for provider in BODY_PROVIDERS {
         for value in [
             "7",
             "null",

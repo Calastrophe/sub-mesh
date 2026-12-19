@@ -36,17 +36,29 @@ const GEMINI: Weights = Weights {
     output: 6.0,
 };
 
+/// Whether an Antigravity request for `model` runs on a Claude model.
+/// Antigravity serves both Gemini and Claude models, and prices each as its
+/// own provider does.
+fn antigravity_claude(model: &str) -> bool {
+    model.contains("claude")
+}
+
 /// The price of a model relative to the provider's reference model, from
 /// the model family in its name. Unknown models count as the reference.
 fn model_factor(provider: Provider, model: Option<&str>) -> f64 {
     let model = model.unwrap_or_default().to_ascii_lowercase();
+    let provider = match provider {
+        Provider::Antigravity if antigravity_claude(&model) => Provider::Claude,
+        Provider::Antigravity => Provider::Gemini,
+        other => other,
+    };
     match provider {
         Provider::Claude if model.contains("opus") => 5.0 / 3.0,
         Provider::Claude if model.contains("haiku") => 1.0 / 3.0,
         Provider::Codex if model.contains("luna") || model.contains("mini") => 0.2,
         Provider::Gemini if model.contains("flash-lite") => 0.05,
         Provider::Gemini if model.contains("flash") => 0.25,
-        Provider::Claude | Provider::Codex | Provider::Gemini => 1.0,
+        Provider::Claude | Provider::Codex | Provider::Gemini | Provider::Antigravity => 1.0,
     }
 }
 
@@ -57,6 +69,12 @@ pub fn spend(provider: Provider, model: Option<&str>, usage: &TokenUsage) -> f64
         Provider::Claude => &CLAUDE,
         Provider::Codex => &CODEX,
         Provider::Gemini => &GEMINI,
+        Provider::Antigravity
+            if model.is_some_and(|model| antigravity_claude(&model.to_ascii_lowercase())) =>
+        {
+            &CLAUDE
+        }
+        Provider::Antigravity => &GEMINI,
     };
     let uncached = usage
         .input
@@ -115,6 +133,15 @@ mod tests {
         let flash = spend(Provider::Gemini, Some("gemini-3-flash-preview"), &tokens);
         let lite = spend(Provider::Gemini, Some("gemini-2.5-flash-lite"), &tokens);
         assert!(pro > flash && flash > lite);
+        let agy_flash = spend(Provider::Antigravity, Some("gemini-3-flash"), &tokens);
+        assert!((agy_flash - flash).abs() < 1e-9);
+        let agy_opus = spend(
+            Provider::Antigravity,
+            Some("claude-opus-4-5-thinking"),
+            &tokens,
+        );
+        let opus = spend(Provider::Claude, Some("claude-opus-4-5"), &tokens);
+        assert!((agy_opus - opus).abs() < 1e-9);
     }
 
     #[test]

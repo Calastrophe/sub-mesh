@@ -30,7 +30,8 @@ pub fn stored(id: &str, provider: Provider) -> StoredAccount {
             expires_at: None,
             chatgpt_account_id: None,
             email: None,
-            gemini_project_id: (provider == Provider::Gemini).then(|| "account-project".to_owned()),
+            gemini_project_id: matches!(provider, Provider::Gemini | Provider::Antigravity)
+                .then(|| "account-project".to_owned()),
         },
     }
 }

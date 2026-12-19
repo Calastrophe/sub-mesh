@@ -26,7 +26,7 @@ use mesh_core::api::Transport;
 use mesh_core::protocol::{
     DENIED_HEADER, DENIED_MODEL, HEADROOM_HEADER, HeadroomHint, RELAY_PREFIX,
 };
-use mesh_core::{GeminiMethod, Provider};
+use mesh_core::{AntigravityCall, GeminiMethod, Provider};
 use mesh_relay::MeshHeaders;
 use serde_json::{Value, json};
 
@@ -83,6 +83,16 @@ pub async fn gemini(
     relay(&state, Provider::Gemini, addr, upgrade, request).await
 }
 
+/// `ANY /antigravity/{*path}`
+pub async fn antigravity(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    upgrade: Upgrade,
+    request: Request,
+) -> Response {
+    relay(&state, Provider::Antigravity, addr, upgrade, request).await
+}
+
 /// The path after `/<provider>`, such as `/v1/messages`.
 fn upstream_path(path: &str, provider: Provider) -> &str {
     path.strip_prefix('/')
@@ -136,17 +146,31 @@ fn valid_endpoint(
             };
             *method == verb && !websocket
         }),
+        (Provider::Antigravity, rest) => AntigravityCall::from_path(rest).is_some_and(|call| {
+            let verb = if call.is_get() {
+                axum::http::Method::GET
+            } else {
+                axum::http::Method::POST
+            };
+            *method == verb && !websocket
+        }),
         _ => false,
     }
 }
 
-/// Whether a request to `rest` names its model at the top level of its
-/// body. Of Gemini's methods only the generate calls do, as the daemon's
-/// allowlist check also assumes.
-fn names_model(provider: Provider, rest: &str) -> bool {
+/// The model that a request to `rest` asks for, given the one named at
+/// the top level of its body. Of Gemini's methods only the generate calls
+/// name one there, as the daemon's allowlist check also assumes, and an
+/// Antigravity call names its model in the path instead.
+fn requested_model(provider: Provider, rest: &str, in_body: Option<String>) -> Option<String> {
     match provider {
-        Provider::Codex | Provider::Claude => true,
-        Provider::Gemini => GeminiMethod::from_path(rest).is_some_and(GeminiMethod::generates),
+        Provider::Codex | Provider::Claude => in_body,
+        Provider::Gemini => {
+            in_body.filter(|_| GeminiMethod::from_path(rest).is_some_and(GeminiMethod::generates))
+        }
+        Provider::Antigravity => AntigravityCall::from_path(rest)
+            .and_then(AntigravityCall::model)
+            .map(str::to_owned),
     }
 }
 
@@ -172,7 +196,7 @@ const CLAUDE_LIMIT_STATUSES: [&str; 3] = [
 /// Whether an upstream `429` of `provider` says that the account ran out.
 /// A Claude `429` without a rejected [`CLAUDE_LIMIT_STATUSES`] header is a
 /// short throttle of one request, which the client retries by itself. A
-/// Gemini `429` never is: Gemini's quota is per model, so it speaks for one
+/// Gemini (or Antigravity) `429` never is: Gemini's quota is per model, so it speaks for one
 /// model (or a short throttle), and the CLI falls back to another model on
 /// it. The account's own exhaustion arrives through the usage poll's
 /// `daily` window.
@@ -185,7 +209,7 @@ fn account_limited(provider: Provider, headers: &HeaderMap) -> bool {
                 .is_some_and(|status| status.trim().eq_ignore_ascii_case("rejected"))
         }),
         Provider::Codex => true,
-        Provider::Gemini => false,
+        Provider::Gemini | Provider::Antigravity => false,
     }
 }
 
@@ -551,9 +575,7 @@ pub(crate) async fn relay_as(
         Err((status, message)) => return (status, message).into_response(),
     };
     let mut hints = affinity::http_hints(provider, &parts.headers, &body).await;
-    if !names_model(provider, rest) {
-        hints.model = None;
-    }
+    hints.model = requested_model(provider, rest, hints.model.take());
     run.apply(hints);
     http::relay(&mut run, &job, body).await
 }
@@ -576,13 +598,13 @@ struct Job<'a> {
 }
 
 /// The JSON body of the `503` refusal of `provider`'s request. Gemini's
-/// is Google's error envelope.
+/// and Antigravity's is Google's error envelope.
 fn refusal_body(provider: Provider, message: &str) -> Value {
     let error = |kind: &str| json!({"type": kind, "message": message});
     match provider {
         Provider::Claude => json!({"type": "error", "error": error("overloaded_error")}),
         Provider::Codex => json!({"error": error("mesh_unavailable")}),
-        Provider::Gemini => json!({
+        Provider::Gemini | Provider::Antigravity => json!({
             "error": {"code": 503, "message": message, "status": "UNAVAILABLE"},
         }),
     }
@@ -601,7 +623,7 @@ fn unavailable(provider: Provider, message: &str) -> Response {
 /// The JSON body for a request for a model that no account may serve, as
 /// `provider`'s own clients know it: Codex stops on `model_not_found`,
 /// Claude Code reports `not_found_error` and may fall back to another model,
-/// and Gemini gets Google's `NOT_FOUND`.
+/// and Gemini and Antigravity get Google's `NOT_FOUND`.
 fn model_not_found_body(provider: Provider, model: Option<&str>) -> Value {
     let message = match model {
         Some(model) => format!("mesh: no account may serve the model {model}"),
@@ -619,7 +641,7 @@ fn model_not_found_body(provider: Provider, model: Option<&str>) -> Value {
                 "code": "model_not_found",
             },
         }),
-        Provider::Gemini => json!({
+        Provider::Gemini | Provider::Antigravity => json!({
             "error": {"code": 404, "message": message, "status": "NOT_FOUND"},
         }),
     }

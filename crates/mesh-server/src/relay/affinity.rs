@@ -10,7 +10,7 @@
 //!
 //! Claude can request an hour with `cache_control`. Codex supplies a lifetime in
 //! `prompt_cache_options.ttl` or the Responses API's `prompt_cache_retention`.
-//! Gemini always gets the default.
+//! Gemini and Antigravity always get the default.
 //!
 //! The same parse reads the model: every provider takes it from the top-level
 //! `model` field, and the relay sends the request only to accounts that may
@@ -93,7 +93,7 @@ pub fn from_headers(provider: Provider, headers: &HeaderMap) -> Option<String> {
             "conversation_id",
             "x-claude-code-session-id",
         ],
-        Provider::Gemini => &[
+        Provider::Gemini | Provider::Antigravity => &[
             "session-id",
             "session_id",
             "x-session-id",
@@ -145,6 +145,8 @@ fn large_body_hints(provider: Provider, body: &[u8]) -> BodyHints {
         }
         Provider::Codex => serde_json::from_slice(body).map(|probe: CodexProbe| probe.hints()),
         Provider::Gemini => serde_json::from_slice(body).map(|probe: GeminiProbe| probe.hints()),
+        // The Gemini API body names no model and no session.
+        Provider::Antigravity => Ok(BodyHints::default()),
     }
     .unwrap_or_default()
 }
@@ -157,6 +159,8 @@ fn small_body_hints(provider: Provider, headers: &HeaderMap, body: &[u8]) -> Bod
         Provider::Claude => serde_json::from_slice(body).map(|probe: ClaudeProbe| probe.hints()),
         Provider::Codex => serde_json::from_slice(body).map(|probe: CodexProbe| probe.hints()),
         Provider::Gemini => serde_json::from_slice(body).map(|probe: GeminiProbe| probe.hints()),
+        // The Gemini API body names no model and no session.
+        Provider::Antigravity => Ok(BodyHints::default()),
     }
     .unwrap_or_default()
 }

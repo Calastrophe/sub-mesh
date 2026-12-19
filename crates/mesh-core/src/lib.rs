@@ -5,6 +5,7 @@ mod account;
 pub mod admin;
 mod admission;
 mod allowlist;
+mod antigravity;
 pub mod api;
 mod error;
 mod gemini;
@@ -21,6 +22,7 @@ pub use admission::{Admission, DenyReason, admission};
 pub use allowlist::{
     MAX_PATTERN_LEN, MAX_PATTERNS, ModelAllowlist, ModelAllowlistError, model_allowed,
 };
+pub use antigravity::AntigravityCall;
 pub use error::ApiError;
 pub use gemini::{GeminiMethod, ProjectFields};
 pub use provider::Provider;
