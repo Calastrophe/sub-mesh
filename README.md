@@ -160,16 +160,30 @@ env_key = "MESH_API_KEY"
 supports_websockets = true
 ```
 
-### Gemini CLI
+### Gemini CLI in T3 Code
 
-```sh
-export GOOGLE_GENAI_USE_GCA=true
-export GOOGLE_CLOUD_ACCESS_TOKEN=mesh
-export CODE_ASSIST_ENDPOINT=http://mesh-host:7070/gemini
+In **Settings → Providers**, add **Gemini CLI** from the ACP registry.
+Set these variables in the provider's **Environment** settings, replacing
+`mesh-host` with your server's hostname.
+
+```ini
+GOOGLE_GENAI_USE_GCA=true
+GOOGLE_CLOUD_ACCESS_TOKEN=mesh
+GOOGLE_CLOUD_PROJECT=mesh-placeholder
+CODE_ASSIST_ENDPOINT=http://mesh-host:7070/gemini
 ```
 
-For interactive use, also add this to `~/.gemini/settings.json`:
+The token and project are placeholders. Gemini CLI needs a project when
+Google omits it during setup. The daemon supplies the account's real token
+and project when it forwards requests.
+
+On the machine running the agent, merge this into `~/.gemini/settings.json`
+so ACP uses **Log in with Google**. This setting also applies to other
+Gemini CLI sessions for that user.
 
 ```json
 { "security": { "auth": { "selectedType": "oauth-personal" } } }
 ```
+
+Start a new T3 Code thread with Gemini CLI, send a prompt, and check that
+the request appears in the Mesh dashboard.

@@ -169,6 +169,79 @@ async fn free_tier_onboarding_sends_no_project() {
     );
 }
 
+async fn mock_onboarding_with_env(server: &MockServer, operation: Value) {
+    let mut sent = metadata();
+    sent["duetProject"] = json!("my-proj");
+    mock_load(
+        server,
+        json!({"cloudaicompanionProject": "my-proj", "metadata": sent}),
+        json!({}),
+    )
+    .await;
+    Mock::given(method("POST"))
+        .and(path("/v1internal:onboardUser"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(operation))
+        .expect(1)
+        .mount(server)
+        .await;
+}
+
+#[tokio::test]
+async fn onboarding_errors_take_precedence_over_the_env_project() {
+    let server = MockServer::start().await;
+    mock_onboarding_with_env(
+        &server,
+        json!({"done": true, "error": {"code": 7, "message": "Access denied"}}),
+    )
+    .await;
+    let error = discover(&server, Some("my-proj")).await.unwrap_err();
+    assert!(error.to_string().contains("onboarding failed"), "{error}");
+}
+
+#[tokio::test]
+async fn onboarding_stops_on_a_polled_error() {
+    let server = MockServer::start().await;
+    mock_onboarding_with_env(&server, json!({"name": "operations/op-1"})).await;
+    Mock::given(method("GET"))
+        .and(path("/v1internal/operations/op-1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "operations/op-1", "error": {"code": 7, "message": "Access denied"},
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let error = discover(&server, Some("my-proj")).await.unwrap_err();
+    assert!(error.to_string().contains("onboarding failed"), "{error}");
+}
+
+#[tokio::test]
+async fn malformed_onboarding_cannot_use_the_env_project() {
+    for operation in [
+        json!(null),
+        json!({}),
+        json!({"done": false, "name": ""}),
+        json!({"done": "true", "name": "operations/op-1"}),
+        json!({"done": false, "response": {"cloudaicompanionProject": "premature"}}),
+        json!({"done": true}),
+        json!({"done": true, "response": []}),
+    ] {
+        let server = MockServer::start().await;
+        mock_onboarding_with_env(&server, operation.clone()).await;
+        let error = discover(&server, Some("my-proj")).await.unwrap_err();
+        assert!(
+            error.to_string().contains("malformed"),
+            "{operation}: {error}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn successful_onboarding_without_a_project_uses_the_env_one() {
+    let server = MockServer::start().await;
+    mock_onboarding_with_env(&server, json!({"done": true, "response": {}})).await;
+    assert_eq!(discover(&server, Some("my-proj")).await.unwrap(), "my-proj");
+}
+
 #[tokio::test]
 async fn onboarding_that_never_finishes_times_out() {
     let server = MockServer::start().await;

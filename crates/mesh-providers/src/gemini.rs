@@ -205,10 +205,32 @@ pub(crate) async fn discover_project(
 
     let mut operation = call.post("onboardUser", &onboard).await?;
     let mut polls = 0;
-    while operation.get("done").and_then(Value::as_bool) != Some(true) {
-        let Some(name) = operation.get("name").and_then(Value::as_str) else {
-            break;
-        };
+    let malformed_operation =
+        || ProviderError::Other("malformed Gemini Code Assist onboarding operation".to_owned());
+    loop {
+        if operation.get("error").is_some() {
+            return Err(ProviderError::Other(
+                "Gemini Code Assist onboarding failed".to_owned(),
+            ));
+        }
+        match operation.get("done") {
+            Some(Value::Bool(true)) => {
+                let response = operation
+                    .get("response")
+                    .and_then(Value::as_object)
+                    .ok_or_else(malformed_operation)?;
+                return project_id(response.get("cloudaicompanionProject"))
+                    .or_else(|| env_project.map(str::to_owned))
+                    .ok_or_else(no_project);
+            }
+            None | Some(Value::Bool(false)) if operation.get("response").is_none() => {}
+            _ => return Err(malformed_operation()),
+        }
+        let name = operation
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|name| !name.trim().is_empty())
+            .ok_or_else(malformed_operation)?;
         if polls == setup.poll_attempts {
             return Err(ProviderError::Other(
                 "timed out waiting for Gemini Code Assist onboarding to finish".to_owned(),
@@ -218,13 +240,6 @@ pub(crate) async fn discover_project(
         tokio::time::sleep(setup.poll_interval).await;
         operation = call.get(&format!("v1internal/{name}")).await?;
     }
-    project_id(
-        operation
-            .get("response")
-            .and_then(|response| response.get("cloudaicompanionProject")),
-    )
-    .or_else(|| env_project.map(str::to_owned))
-    .ok_or_else(no_project)
 }
 
 /// A project given as a string or as `{"id": ...}`.
