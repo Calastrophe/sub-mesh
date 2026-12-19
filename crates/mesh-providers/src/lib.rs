@@ -10,6 +10,7 @@ use http::HeaderMap;
 use mesh_core::{Provider, Window};
 use url::Url;
 
+pub mod antigravity;
 mod auth;
 mod claude;
 mod codex;
@@ -118,18 +119,20 @@ pub fn upstream_url(provider: Provider, path_and_query: &str) -> Result<Url, Pro
 ///
 /// Claude: `Authorization: Bearer`, no `x-api-key`, and `oauth-2025-04-20`
 /// added to `anthropic-beta`. Codex: `Authorization: Bearer` and
-/// `ChatGPT-Account-ID`. Gemini: `Authorization: Bearer`. Every other
-/// header is left as it is.
+/// `ChatGPT-Account-ID`. Gemini: `Authorization: Bearer`. Antigravity:
+/// `Authorization: Bearer`, no `x-goog-api-key`, and the app's
+/// `User-Agent`. Every other header is left as it is.
 pub fn apply_auth(provider: Provider, credentials: &Credentials, headers: &mut HeaderMap) {
     match provider {
         Provider::Codex => codex::apply_auth(credentials, headers),
         Provider::Claude => claude::apply_auth(credentials, headers),
         Provider::Gemini => gemini::apply_auth(credentials, headers),
+        Provider::Antigravity => antigravity::apply_auth(credentials, headers),
     }
 }
 
 /// Windows found in upstream response headers. Empty when there are none,
-/// and always for Gemini, which sends no quota headers.
+/// and always for Gemini and Antigravity, which send no quota headers.
 pub fn parse_rate_limit_headers(
     provider: Provider,
     headers: &HeaderMap,
@@ -138,7 +141,7 @@ pub fn parse_rate_limit_headers(
     match provider {
         Provider::Codex => codex::parse_rate_limit_headers(headers, now),
         Provider::Claude => claude::parse_rate_limit_headers(headers),
-        Provider::Gemini => Vec::new(),
+        Provider::Gemini | Provider::Antigravity => Vec::new(),
     }
 }
 

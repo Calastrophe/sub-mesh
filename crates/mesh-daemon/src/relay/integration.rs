@@ -867,3 +867,182 @@ async fn a_gemini_account_without_a_project_is_refused_locally() {
     }
     upstream.verify().await;
 }
+
+/// A daemon with one Antigravity account, `antigravity-1`, whose stored
+/// project is `account-project`, relaying to `upstream`.
+async fn antigravity_relay(name: &str, upstream: &MockServer) -> (Arc<AppState>, Tunnel) {
+    let base = upstream.uri();
+    let server = TestServer::start().await;
+    let state = daemon_state(
+        name,
+        &server.url,
+        "",
+        &format!(
+            r#"
+            [endpoints.antigravity]
+            upstream_base = "{base}"
+            token_url = "{base}/tokens"
+            usage_url = "{base}/usage"
+            "#
+        ),
+        true,
+    );
+    let account = stored("antigravity-1", Provider::Antigravity);
+    TokenStore::new(state.settings.accounts_dir())
+        .save(&account)
+        .unwrap();
+    state.reload().await.unwrap();
+    (state.clone(), Tunnel::connect(&state, server).await)
+}
+
+#[tokio::test]
+async fn antigravity_speaks_the_gemini_api_on_top_of_cloud_code() {
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/usage"))
+        .and(wiremock::matchers::body_json(
+            json!({"project": "account-project"}),
+        ))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({"groups": [{"buckets": [
+                {"window": "5h", "remainingFraction": 0.9, "resetTime": "2099-01-01T00:00:00Z"},
+                {"window": "weekly", "remainingFraction": 0.7, "resetTime": "2099-01-05T00:00:00Z"},
+            ]}]})),
+        )
+        .mount(&upstream)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1internal:streamGenerateContent"))
+        .and(query_param("alt", "sse"))
+        .and(header("authorization", "Bearer access"))
+        .and(header(
+            "user-agent",
+            mesh_providers::antigravity::UPSTREAM_USER_AGENT,
+        ))
+        .and(body_partial_json(json!({
+            "model": "gemini-3-flash",
+            "project": "account-project",
+            "userAgent": "antigravity",
+            "requestType": "agent",
+            "request": {"contents": [{"role": "user", "parts": [{"text": "hi"}]}]},
+        })))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(concat!(
+                    "data: {\"response\": {\"candidates\": [{\"content\": {\"parts\": [{\"text\": \"pong\"}]}}],",
+                    " \"usageMetadata\": {\"promptTokenCount\": 3}}, \"traceId\": \"t\"}\r\n\r\n",
+                )),
+        )
+        .expect(1)
+        .mount(&upstream)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1internal:fetchAvailableModels"))
+        .and(wiremock::matchers::body_json(
+            json!({"project": "account-project"}),
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"models": {
+            "gemini-3-flash": {"displayName": "Gemini 3 Flash"},
+        }})))
+        .expect(1)
+        .mount(&upstream)
+        .await;
+    let (state, tunnel) = antigravity_relay("relay-antigravity", &upstream).await;
+    tokio::time::timeout(WAIT, async {
+        while state.daemon_report().accounts[0].windows.len() < 2 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the quota poll reports the 5-hour and weekly windows");
+
+    let response = tunnel
+        .request(
+            Method::POST,
+            "/relay/antigravity-1/v1beta/models/gemini-3-flash:streamGenerateContent?alt=sse",
+        )
+        .header("authorization", "Bearer mesh")
+        .header("x-goog-api-key", "mesh")
+        .body(
+            r#"{"contents":[{"role":"user","parts":[{"text":"hi"}]}],
+                "project":"consumer-project","enabledCreditTypes":["GOOGLE_ONE_AI"]}"#,
+        )
+        .send()
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.text().await,
+        "data: {\"candidates\": [{\"content\": {\"parts\": [{\"text\": \"pong\"}]}}], \"usageMetadata\": {\"promptTokenCount\": 3}}\r\n\r\n"
+    );
+    let sent: serde_json::Value = serde_json::from_slice(
+        &upstream
+            .received_requests()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|request| request.url.path() == "/v1internal:streamGenerateContent")
+            .unwrap()
+            .body,
+    )
+    .unwrap();
+    assert!(sent.get("enabledCreditTypes").is_none(), "{sent}");
+    assert!(sent["request"].get("project").is_none(), "{sent}");
+
+    let response = tunnel
+        .request(
+            Method::GET,
+            "/relay/antigravity-1/v1beta/models?pageSize=1000",
+        )
+        .send()
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(
+        response
+            .text()
+            .await
+            .contains(r#""name":"models/gemini-3-flash""#)
+    );
+
+    let id = "antigravity-1".parse().unwrap();
+    state
+        .set_account_models(&id, Some(ModelAllowlist::new(["gemini-*"]).unwrap()))
+        .unwrap();
+    let response = tunnel
+        .request(
+            Method::POST,
+            "/relay/antigravity-1/v1beta/models/claude-sonnet-4-5:generateContent",
+        )
+        .body(r#"{"contents":[]}"#)
+        .send()
+        .await;
+    assert_eq!(response.headers()[DENIED_HEADER], DENIED_MODEL);
+    state.set_account_models(&id, None).unwrap();
+
+    for (path, status) in [
+        (
+            "/relay/antigravity-1/v1internal:onboardUser",
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            "/relay/antigravity-1/v1beta/models/m:embedContent",
+            StatusCode::NOT_FOUND,
+        ),
+    ] {
+        let response = tunnel.request(Method::POST, path).body("{}").send().await;
+        assert_eq!(response.status(), status, "{path}");
+    }
+    let response = tunnel
+        .request(
+            Method::POST,
+            "/relay/antigravity-1/v1beta/models/gemini-3-flash:generateContent",
+        )
+        .body("[]")
+        .send()
+        .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+    state.stop_background().await;
+    upstream.verify().await;
+    let _ = std::fs::remove_dir_all(&state.settings.data_dir);
+}

@@ -166,6 +166,7 @@ fn router(state: Arc<AppState>) -> Router {
         .route("/claude/{*path}", any(relay::claude))
         .route("/codex/{*path}", any(relay::codex))
         .route("/gemini/{*path}", any(relay::gemini))
+        .route("/antigravity/{*path}", any(relay::antigravity))
         .merge(api)
         .merge(session)
         .merge(web)

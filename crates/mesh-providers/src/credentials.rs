@@ -13,7 +13,8 @@ pub struct Credentials {
     /// ChatGPT account id, sent as `ChatGPT-Account-ID` (Codex only).
     pub chatgpt_account_id: Option<String>,
     pub email: Option<String>,
-    /// Google Cloud project that Gemini requests are billed to (Gemini only).
+    /// Google Cloud project that Gemini or Antigravity requests are billed to
+    /// (Gemini and Antigravity only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gemini_project_id: Option<String>,
 }

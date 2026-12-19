@@ -1,6 +1,6 @@
 # sub-mesh
 
-Pool Claude, Codex, and Gemini subscriptions across your machines over Tailscale.
+Pool Claude, Codex, Gemini, and Antigravity subscriptions across your machines over Tailscale.
 
 - **`mesh-server`** runs on an always-on Linux host and serves the API and dashboard.
 - **`mesh-daemon`** runs on each machine that has subscriptions.
@@ -54,6 +54,7 @@ Add the subscriptions this machine shares. Each login opens a browser. Add
 meshctl login claude
 meshctl login codex
 meshctl login gemini
+meshctl login antigravity
 ```
 
 A Gemini Workspace or Standard tier account also needs a Google Cloud
@@ -187,3 +188,17 @@ Gemini CLI sessions for that user.
 
 Start a new T3 Code thread with Gemini CLI, send a prompt, and check that
 the request appears in the Mesh dashboard.
+
+### Antigravity
+
+The Antigravity route speaks the public Gemini API (`v1beta/models`), so any
+Gemini API client works. Its models include the Gemini and Claude models
+that Antigravity offers. With the Gemini CLI:
+
+```sh
+export GEMINI_API_KEY=mesh
+export GOOGLE_GEMINI_BASE_URL=http://mesh-host:7070/antigravity
+```
+
+With the `google-genai` SDK, set `base_url` to
+`http://mesh-host:7070/antigravity` and any API key.

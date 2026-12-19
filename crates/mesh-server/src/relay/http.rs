@@ -65,7 +65,10 @@ pub(super) async fn relay(run: &mut Run<'_>, job: &Job<'_>, body: Bytes) -> Resp
     let mut candidates = candidates.into_iter();
     let mut headers = job.headers.clone();
     // Ask for a plain answer, so that the tracker can read its usage.
-    if matches!(run.provider, Provider::Claude | Provider::Gemini) {
+    if matches!(
+        run.provider,
+        Provider::Claude | Provider::Gemini | Provider::Antigravity
+    ) {
         headers.insert(
             header::ACCEPT_ENCODING,
             HeaderValue::from_static("identity"),

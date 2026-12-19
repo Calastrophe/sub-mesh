@@ -273,6 +273,71 @@ async fn a_gemini_request_keeps_its_method_path_and_asks_for_a_plain_answer() {
 }
 
 #[tokio::test]
+async fn an_antigravity_request_relays_only_the_gemini_api() {
+    let stub = Stub::new();
+    stub.on(
+        Method::POST,
+        "/relay/ag/v1beta/models/gemini-3-flash:streamGenerateContent",
+        Reply::status(200)
+            .header("content-type", "text/event-stream")
+            .body(
+                "data: {\"usageMetadata\":{\"promptTokenCount\":3,\"candidatesTokenCount\":2}}\n\n",
+            ),
+    );
+    let antigravity = AccountReport {
+        provider: Provider::Antigravity,
+        ..account("ag", 0.7)
+    };
+    let state = relay_state(stub.router(), vec![antigravity]).await;
+    let addr = serve(state.clone()).await;
+    let client = reqwest::Client::new();
+    let response = client
+        .post(format!(
+            "http://{addr}/antigravity/v1beta/models/gemini-3-flash:streamGenerateContent?alt=sse"
+        ))
+        .header("accept-encoding", "gzip")
+        .header("content-type", "application/json")
+        .body(r#"{"contents":[]}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    response.text().await.unwrap();
+    let seen = stub.seen();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].query.as_deref(), Some("alt=sse"));
+    assert_eq!(seen[0].headers["accept-encoding"], "identity");
+    let mut record = None;
+    for _ in 0..50 {
+        record = models::logged(&state, 1).await.pop();
+        if record.as_ref().is_some_and(|record| record.usage.is_some()) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let record = record.unwrap();
+    assert_eq!(record.model.as_deref(), Some("gemini-3-flash"));
+    let usage = record.usage.expect("the stream's usage is tracked");
+    assert_eq!((usage.input, usage.output), (3, 2));
+
+    for (method, path) in [
+        (Method::POST, "/antigravity/v1internal:generateContent"),
+        (Method::POST, "/antigravity/v1beta/models/m:embedContent"),
+        (Method::GET, "/antigravity/v1beta/models/m:generateContent"),
+        (Method::POST, "/antigravity/v1beta/models"),
+    ] {
+        let refused = client
+            .request(method, format!("http://{addr}{path}"))
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(refused.status(), 404, "{path}");
+    }
+    assert_eq!(stub.seen().len(), 1);
+}
+
+#[tokio::test]
 async fn http_retries_mesh_denials_and_upstream_429s() {
     let stub = relays(vec![
         ("a", denied()),

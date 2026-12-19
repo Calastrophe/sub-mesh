@@ -32,7 +32,7 @@ pub(crate) enum Command {
     /// For a Gemini Workspace or Standard tier account, set
     /// GOOGLE_CLOUD_PROJECT to the Google Cloud project to use.
     Login {
-        /// codex, claude, or gemini.
+        /// codex, claude, gemini, or antigravity.
         provider: Provider,
         /// Paste the redirect URL or code instead of using a browser callback.
         #[arg(long)]

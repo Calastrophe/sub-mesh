@@ -21,7 +21,9 @@ use http::{HeaderMap, Method, StatusCode, Uri};
 use mesh_core::protocol::{
     DENIED_HEADER, DENIED_MODEL, HEADROOM_HEADER, HeadroomHint, MODEL_HEADER, RELAY_PREFIX,
 };
-use mesh_core::{AccountId, Admission, DenyReason, GeminiMethod, Provider, Window};
+use mesh_core::{
+    AccountId, Admission, AntigravityCall, DenyReason, GeminiMethod, Provider, Window,
+};
 use mesh_providers::{Credentials, ProviderError};
 use mesh_relay::{MeshHeaders, UpstreamSocket};
 use serde::Deserialize;
@@ -31,6 +33,7 @@ use url::Url;
 use crate::api;
 use crate::state::{AccountState, AppState};
 
+mod antigravity;
 mod frames;
 
 /// Largest request body the relay buffers.
@@ -66,10 +69,34 @@ async fn relay(
     if let Some(response) = refusal(&state, &account) {
         return response;
     }
+    let path = path_and_query
+        .split_once('?')
+        .map_or(path_and_query.as_str(), |(path, _)| path);
+    let (gemini, antigravity) = match account.provider {
+        Provider::Codex | Provider::Claude => (None, None),
+        Provider::Gemini => {
+            let Some(method) = GeminiMethod::from_path(path) else {
+                return (StatusCode::NOT_FOUND, "unsupported Gemini method\n").into_response();
+            };
+            (Some(method), None)
+        }
+        Provider::Antigravity => {
+            let Some(call) = AntigravityCall::from_path(path) else {
+                return (StatusCode::NOT_FOUND, "unsupported Antigravity call\n").into_response();
+            };
+            (None, Some(call))
+        }
+    };
+    // Antigravity consumers speak the Gemini API; the account answers Cloud
+    // Code's method for the call instead.
+    let upstream_path = match antigravity {
+        Some(call) => Cow::Owned(mesh_providers::antigravity::upstream_path(call)),
+        None => Cow::Borrowed(path_and_query.as_str()),
+    };
     let url = match state
         .settings
         .endpoints(account.provider)
-        .upstream_url(&path_and_query)
+        .upstream_url(&upstream_path)
     {
         Ok(url) => url,
         Err(err) => {
@@ -80,26 +107,18 @@ async fn relay(
                 .into_response();
         }
     };
-    let gemini = match account.provider {
-        Provider::Codex | Provider::Claude => None,
-        Provider::Gemini => {
-            let path = path_and_query
-                .split_once('?')
-                .map_or(path_and_query.as_str(), |(path, _)| path);
-            let Some(method) = GeminiMethod::from_path(path) else {
-                return (StatusCode::NOT_FOUND, "unsupported Gemini method\n").into_response();
-            };
-            Some(method)
-        }
-    };
     let call = Call {
         state: &state,
         account: &account,
         url,
         headers: &parts.headers,
         gemini,
+        antigravity,
     };
     if mesh_relay::is_websocket_request(&parts) {
+        if antigravity.is_some() {
+            return (StatusCode::BAD_REQUEST, "Antigravity has no WebSocket\n").into_response();
+        }
         let Ok(upgrade) = ws else {
             return (StatusCode::BAD_REQUEST, "invalid WebSocket upgrade\n").into_response();
         };
@@ -168,6 +187,9 @@ struct Call<'a> {
     /// The Code Assist method of a Gemini request. The server relays no
     /// other, and the daemon must know the method to rewrite its body.
     gemini: Option<GeminiMethod>,
+    /// The Gemini API call of an Antigravity request, which the daemon
+    /// turns into a Cloud Code request and its answer back.
+    antigravity: Option<AntigravityCall<'a>>,
 }
 
 impl Call<'_> {
@@ -184,6 +206,9 @@ impl Call<'_> {
     }
 
     fn upstream_headers(&self, credentials: &Credentials) -> HeaderMap {
+        if self.antigravity.is_some() {
+            return mesh_providers::antigravity::upstream_headers(credentials);
+        }
         let mut headers = mesh_relay::forward_request_headers(self.headers, MeshHeaders::Strip);
         headers.remove(COOKIE);
         mesh_providers::apply_auth(self.account.provider, credentials, &mut headers);
@@ -226,6 +251,11 @@ impl Call<'_> {
 
     fn model_refusal(&self, method: &Method, body: &[u8]) -> Option<Response> {
         let models = self.state.effective_models(self.account)?;
+        // An Antigravity call names its model in the path.
+        if let Some(call) = self.antigravity {
+            let model = call.model()?;
+            return (!models.allows(model)).then(|| denied_model_response(model));
+        }
         // Of Gemini's methods only the generate calls name a model, as the
         // server's routing also assumes.
         if self.gemini.is_some_and(|method| !method.generates()) {
@@ -257,6 +287,9 @@ impl Call<'_> {
         body: &Bytes,
         credentials: &Credentials,
     ) -> Result<Bytes, (StatusCode, &'static str)> {
+        if let Some(call) = self.antigravity {
+            return antigravity::upstream_body(call, self.headers, body, credentials);
+        }
         let Some(method) = self
             .gemini
             .filter(|method| method.project_fields().is_some())
@@ -306,9 +339,15 @@ impl Call<'_> {
                 Err(refusal) => return refusal.into_response(),
             };
             let headers = self.upstream_headers(&credentials);
+            // Every Cloud Code method is a POST, the model list too.
+            let upstream_method = if self.antigravity.is_some() {
+                Method::POST
+            } else {
+                method.clone()
+            };
             let response = match mesh_relay::send(
                 &self.state.upstream,
-                method.clone(),
+                upstream_method,
                 self.url.clone(),
                 headers,
                 upstream_body,
@@ -343,7 +382,10 @@ impl Call<'_> {
         let mut response =
             mesh_relay::into_response(response, MeshHeaders::Strip, headroom_headers(&admission));
         response.headers_mut().remove(SET_COOKIE);
-        response
+        match self.antigravity {
+            Some(call) => antigravity::answer(call, response).await,
+            None => response,
+        }
     }
 
     async fn websocket(self, upgrade: WebSocketUpgrade, mut credentials: Credentials) -> Response {
@@ -492,7 +534,7 @@ pub(crate) fn request_model(body: &[u8]) -> BodyModel<'_> {
 }
 
 /// Whether the request body has no `Content-Encoding` other than `identity`.
-fn identity_encoded(headers: &HeaderMap) -> bool {
+pub(crate) fn identity_encoded(headers: &HeaderMap) -> bool {
     headers
         .get_all(CONTENT_ENCODING)
         .iter()

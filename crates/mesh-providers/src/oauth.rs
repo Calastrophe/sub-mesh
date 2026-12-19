@@ -11,7 +11,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use url::Url;
 
-use crate::{Credentials, Endpoints, ProviderError, claude, codex, gemini, jwt};
+use crate::{Credentials, Endpoints, ProviderError, antigravity, claude, codex, gemini, jwt};
 
 /// Timeout for one request to a provider endpoint.
 pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -55,6 +55,7 @@ pub(crate) fn app(provider: Provider) -> &'static OAuthApp {
         Provider::Codex => &codex::APP,
         Provider::Claude => &claude::APP,
         Provider::Gemini => &gemini::APP,
+        Provider::Antigravity => &antigravity::APP,
     }
 }
 
@@ -91,6 +92,7 @@ impl TokenResponse {
             Provider::Codex => codex::identity(self),
             Provider::Claude => claude::identity(self),
             Provider::Gemini => gemini::identity(self),
+            Provider::Antigravity => antigravity::identity(self),
         }
     }
 

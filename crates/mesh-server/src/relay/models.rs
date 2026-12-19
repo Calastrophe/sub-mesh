@@ -149,12 +149,13 @@ pub(crate) enum Catalog {
 }
 
 impl Catalog {
-    /// The model list of `provider`. Gemini Code Assist has none.
+    /// The model list of `provider`. Gemini Code Assist has none, and
+    /// Antigravity's comes from one account as it is.
     fn of(provider: Provider) -> Option<Self> {
         match provider {
             Provider::Codex => Some(Self::Codex),
             Provider::Claude => Some(Self::Claude),
-            Provider::Gemini => None,
+            Provider::Gemini | Provider::Antigravity => None,
         }
     }
 
