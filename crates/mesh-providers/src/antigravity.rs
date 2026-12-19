@@ -121,12 +121,13 @@ fn fraction(value: &Value) -> Option<f64> {
 /// Read the quota body: `groups` of model families, each with `buckets`
 /// `{"window": "5h"|"weekly", "remainingFraction": <0-1>, "resetTime": ...}`.
 ///
-/// Mesh windows are account-wide, so each window is the bucket of that
-/// window with the most quota left: the account stays usable while any
-/// model family has quota. Protobuf JSON leaves out a zero, so a bucket
-/// with a reset time and no fraction has none left.
+/// Mesh windows are account-wide, so each window tracks the bucket of that
+/// window with the least quota left (most used): usage in one model family
+/// (e.g. Gemini) is not masked by an untouched family (e.g. Claude/GPT).
+/// Protobuf JSON leaves out a zero, so a bucket with a reset time and no
+/// fraction has none left.
 pub(crate) fn parse_usage(body: &Value) -> Vec<Window> {
-    let mut fullest: BTreeMap<&'static str, (u32, f64, &Value)> = BTreeMap::new();
+    let mut tightest: BTreeMap<&'static str, (u32, f64, &Value)> = BTreeMap::new();
     let buckets = body
         .get("groups")
         .and_then(Value::as_array)
@@ -158,11 +159,11 @@ pub(crate) fn parse_usage(body: &Value) -> Vec<Window> {
             remaining /= 100.0;
         }
         let remaining = remaining.clamp(0.0, 1.0);
-        if fullest.get(id).is_none_or(|(_, kept, _)| remaining > *kept) {
-            fullest.insert(id, (minutes, remaining, bucket));
+        if tightest.get(id).is_none_or(|(_, kept, _)| remaining < *kept) {
+            tightest.insert(id, (minutes, remaining, bucket));
         }
     }
-    fullest
+    tightest
         .into_iter()
         .map(|(id, (minutes, remaining, bucket))| Window {
             id: id.to_owned(),

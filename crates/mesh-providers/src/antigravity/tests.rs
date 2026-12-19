@@ -133,7 +133,7 @@ fn auth_replaces_consumer_credentials_and_speaks_as_the_app() {
 }
 
 #[test]
-fn the_quota_windows_follow_the_family_with_the_most_left() {
+fn the_quota_windows_follow_the_family_with_the_least_left() {
     let windows = parse_usage(&json!({"groups": [
         {"displayName": "Gemini", "buckets": [
             {"bucketId": "g-5h", "window": "5h", "remainingFraction": 0.25, "resetTime": "2026-12-04T03:00:00Z"},
@@ -141,23 +141,29 @@ fn the_quota_windows_follow_the_family_with_the_most_left() {
         ]},
         {"displayName": "Claude", "buckets": [
             {"bucketId": "c-5h", "window": "5h", "remainingFraction": 0.75, "resetTime": "2026-12-04T05:00:00Z"},
-            {"bucketId": "c-w", "window": "WEEKLY", "resetTime": "2026-12-09T00:00:00Z"},
+            {"bucketId": "c-w", "window": "WEEKLY", "remainingFraction": 1.0},
             {"bucketId": "odd", "window": "monthly", "remainingFraction": 1.0},
         ]},
     ]}));
     assert_eq!(windows.len(), 2);
     let five = windows.iter().find(|w| w.id == "five_hour").unwrap();
     assert_eq!(five.duration_minutes, Some(300));
-    assert!((five.used - 0.25).abs() < 1e-9);
+    assert!((five.used - 0.75).abs() < 1e-9);
     assert_eq!(
         five.resets_at,
-        DateTime::parse_from_rfc3339("2026-12-04T05:00:00Z")
+        DateTime::parse_from_rfc3339("2026-12-04T03:00:00Z")
             .ok()
             .map(|t| t.with_timezone(&Utc))
     );
     let weekly = windows.iter().find(|w| w.id == "weekly").unwrap();
     assert_eq!(weekly.duration_minutes, Some(10_080));
     assert!((weekly.used - 0.5).abs() < 1e-9);
+    assert_eq!(
+        weekly.resets_at,
+        DateTime::parse_from_rfc3339("2026-12-08T00:00:00Z")
+            .ok()
+            .map(|t| t.with_timezone(&Utc))
+    );
     assert!(!weekly.limited);
 
     let spent = parse_usage(&json!({"groups": [{"buckets": [
