@@ -221,3 +221,49 @@ fn long_messages_are_clipped() {
     let message = error_message(multibyte.as_bytes()).unwrap();
     assert_eq!(message.chars().count(), MAX_ERROR_CHARS);
 }
+
+const GEMINI_FIRST: &str = r#"{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"a"}]}}],"usageMetadata":{"promptTokenCount":100,"candidatesTokenCount":2,"totalTokenCount":102}},"traceId":"t1"}"#;
+const GEMINI_LAST: &str = r#"{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"b"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":100,"cachedContentTokenCount":60,"candidatesTokenCount":9,"thoughtsTokenCount":3,"toolUsePromptTokenCount":5,"totalTokenCount":117},"modelVersion":"gemini-3-flash-preview"},"traceId":"t1"}"#;
+
+#[test]
+fn gemini_usage_is_the_last_snapshot_not_a_sum() {
+    let found = tally(
+        Provider::Gemini,
+        &[
+            GEMINI_FIRST,
+            r#"{"response":{"candidates":[{"content":{"parts":[{"text":"no usage here"}]}}]}}"#,
+            GEMINI_LAST,
+        ],
+    );
+    assert_eq!(found.responses, 1);
+    assert_eq!(found.usage, Some(usage(105, 60, 0, 12, 3)));
+    assert_eq!(found.error, None);
+
+    let only_text = tally(
+        Provider::Gemini,
+        &[r#"{"response":{"candidates":[{"content":{"parts":[{"text":"x"}]}}]}}"#],
+    );
+    assert_eq!(only_text, Completion::default());
+}
+
+#[test]
+fn a_gemini_document_has_its_usage_metadata_near_the_end() {
+    let mut tally = Tally::new(Provider::Gemini);
+    tally.document(GEMINI_LAST.as_bytes());
+    assert_eq!(tally.completion().usage, Some(usage(105, 60, 0, 12, 3)));
+
+    let mut tally = Tally::new(Provider::Gemini);
+    tally.document(br#"{"response":{"usage":{"input_tokens":3}}}"#);
+    assert_eq!(tally.completion(), Completion::default());
+}
+
+#[test]
+fn gemini_errors_are_found_in_events_and_bodies() {
+    let envelope = r#"{"error":{"code":429,"message":"Resource has been exhausted","status":"RESOURCE_EXHAUSTED"}}"#;
+    let found = tally(Provider::Gemini, &[GEMINI_FIRST, envelope]);
+    assert_eq!(found.error.as_deref(), Some("Resource has been exhausted"));
+    assert_eq!(
+        error_message(envelope.as_bytes()).as_deref(),
+        Some("Resource has been exhausted")
+    );
+}

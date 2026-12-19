@@ -139,13 +139,38 @@ impl ModelLists {
     }
 }
 
-/// Whether the request is for the model list of `provider`, whatever its query.
-pub(super) fn is_list(provider: Provider, method: &Method, rest: &str) -> bool {
-    let path = match provider {
-        Provider::Codex => "/models",
-        Provider::Claude => "/v1/models",
-    };
-    *method == Method::GET && rest == path
+/// The format of a provider's model list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Catalog {
+    /// `{"models": [...]}`, entries keyed by `slug`.
+    Codex,
+    /// `{"data": [...], ...}`, entries keyed by `id`.
+    Claude,
+}
+
+impl Catalog {
+    /// The model list of `provider`. Gemini Code Assist has none.
+    fn of(provider: Provider) -> Option<Self> {
+        match provider {
+            Provider::Codex => Some(Self::Codex),
+            Provider::Claude => Some(Self::Claude),
+            Provider::Gemini => None,
+        }
+    }
+
+    /// The path of the list below the provider's route.
+    pub(crate) fn path(self) -> &'static str {
+        match self {
+            Self::Codex => "/models",
+            Self::Claude => "/v1/models",
+        }
+    }
+}
+
+/// The catalog that the request asks for, whatever its query, when it is
+/// for the model list of `provider`.
+pub(super) fn requested(provider: Provider, method: &Method, rest: &str) -> Option<Catalog> {
+    Catalog::of(provider).filter(|catalog| *method == Method::GET && rest == catalog.path())
 }
 
 /// One account's answer.
@@ -154,12 +179,12 @@ struct Answer {
     body: Bytes,
 }
 
-/// Answer a request for the model list of `run`'s provider.
+/// Answer a request for `catalog`, the model list of `run`'s provider.
 ///
 /// A kept list answers at once. Otherwise eligible accounts are asked,
 /// and the answers that arrive in time are merged. With no usable answer the
 /// result is a `503`.
-pub(super) async fn serve(run: &mut Run<'_>, job: &Job<'_>) -> Response {
+pub(super) async fn serve(run: &mut Run<'_>, job: &Job<'_>, catalog: Catalog) -> Response {
     let state = run.state;
     let key: ListKey = (run.provider, job.query.map(str::to_owned));
     let revision = state.with_registry(|registry| registry.models_revision());
@@ -175,7 +200,7 @@ pub(super) async fn serve(run: &mut Run<'_>, job: &Job<'_>) -> Response {
         };
         return run.finish(None, failed(message), None).await;
     }
-    let Some(list) = merge(run, &answers, revision) else {
+    let Some(list) = merge(run, &answers, revision, catalog) else {
         return run
             .finish(
                 None,
@@ -324,9 +349,9 @@ async fn ask(
 
 /// The entries of one account's answer, each with its `slug` or `id`. Entries
 /// without one are left out, since neither client can use them.
-fn entries(provider: Provider, body: &[u8]) -> Option<Vec<(String, &RawValue)>> {
+fn entries(catalog: Catalog, body: &[u8]) -> Option<Vec<(String, &RawValue)>> {
     #[derive(Deserialize)]
-    struct Catalog<'a> {
+    struct Models<'a> {
         #[serde(borrow)]
         models: Vec<&'a RawValue>,
     }
@@ -337,19 +362,19 @@ fn entries(provider: Provider, body: &[u8]) -> Option<Vec<(String, &RawValue)>> 
         data: Vec<&'a RawValue>,
     }
 
-    let raws = match provider {
-        Provider::Codex => serde_json::from_slice::<Catalog>(body).ok()?.models,
-        Provider::Claude => serde_json::from_slice::<Page>(body).ok()?.data,
+    let raws = match catalog {
+        Catalog::Codex => serde_json::from_slice::<Models>(body).ok()?.models,
+        Catalog::Claude => serde_json::from_slice::<Page>(body).ok()?.data,
     };
     Some(
         raws.into_iter()
-            .filter_map(|raw| Some((entry_key(provider, raw)?, raw)))
+            .filter_map(|raw| Some((entry_key(catalog, raw)?, raw)))
             .collect(),
     )
 }
 
 /// The model id of an entry: a Codex `slug` or a Claude `id`.
-fn entry_key(provider: Provider, entry: &RawValue) -> Option<String> {
+fn entry_key(catalog: Catalog, entry: &RawValue) -> Option<String> {
     #[derive(Deserialize)]
     struct Slug {
         slug: String,
@@ -360,20 +385,20 @@ fn entry_key(provider: Provider, entry: &RawValue) -> Option<String> {
         id: String,
     }
 
-    let key = match provider {
-        Provider::Codex => serde_json::from_str::<Slug>(entry.get()).ok()?.slug,
-        Provider::Claude => serde_json::from_str::<Id>(entry.get()).ok()?.id,
+    let key = match catalog {
+        Catalog::Codex => serde_json::from_str::<Slug>(entry.get()).ok()?.slug,
+        Catalog::Claude => serde_json::from_str::<Id>(entry.get()).ok()?.id,
     };
     (!key.is_empty()).then_some(key)
 }
 
 /// Merge the answers, which are in account id order, into one list, and
 /// record each account's model ids. `None` when no answer can be read.
-fn merge(run: &Run<'_>, answers: &[Answer], revision: u64) -> Option<Cached> {
+fn merge(run: &Run<'_>, answers: &[Answer], revision: u64, catalog: Catalog) -> Option<Cached> {
     let provider = run.provider;
     let mut listings = Vec::with_capacity(answers.len());
     for answer in answers {
-        match entries(provider, &answer.body) {
+        match entries(catalog, &answer.body) {
             Some(entries) => listings.push((&answer.candidate, entries)),
             None => {
                 tracing::warn!(account = %answer.candidate.id, "account sent an unreadable model list");
@@ -410,8 +435,8 @@ fn merge(run: &Run<'_>, answers: &[Answer], revision: u64) -> Option<Cached> {
             }
         }
     }
-    let body = render(provider, &kept);
-    let etag = (provider == Provider::Codex).then(|| etag(&body));
+    let body = render(catalog, &kept);
+    let etag = (catalog == Catalog::Codex).then(|| etag(&body));
     Some(Cached {
         body: body.into(),
         etag,
@@ -420,13 +445,13 @@ fn merge(run: &Run<'_>, answers: &[Answer], revision: u64) -> Option<Cached> {
     })
 }
 
-/// The provider's envelope around `kept`, whose entries are copied as sent.
-fn render(provider: Provider, kept: &[(&str, &RawValue)]) -> Vec<u8> {
+/// The catalog's envelope around `kept`, whose entries are copied as sent.
+fn render(catalog: Catalog, kept: &[(&str, &RawValue)]) -> Vec<u8> {
     let size: usize = kept.iter().map(|(_, entry)| entry.get().len() + 1).sum();
     let mut body = Vec::with_capacity(size + 96);
-    body.extend_from_slice(match provider {
-        Provider::Codex => br#"{"models":["#,
-        Provider::Claude => br#"{"data":["#,
+    body.extend_from_slice(match catalog {
+        Catalog::Codex => br#"{"models":["#,
+        Catalog::Claude => br#"{"data":["#,
     });
     for (position, (_, entry)) in kept.iter().enumerate() {
         if position > 0 {
@@ -435,7 +460,7 @@ fn render(provider: Provider, kept: &[(&str, &RawValue)]) -> Vec<u8> {
         body.extend_from_slice(entry.get().as_bytes());
     }
     body.push(b']');
-    if provider == Provider::Claude {
+    if catalog == Catalog::Claude {
         let id = |entry: Option<&(&str, &RawValue)>| {
             serde_json::to_string(&entry.map(|(id, _)| *id)).unwrap_or_else(|_| "null".to_owned())
         };

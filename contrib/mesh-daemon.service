@@ -1,5 +1,5 @@
 [Unit]
-Description=mesh daemon (shares this machine's Codex and Claude subscriptions over the tailnet; dials out to mesh-server, exposes a loopback admin API)
+Description=mesh daemon (shares this machine's Codex, Claude, and Gemini subscriptions over the tailnet; dials out to mesh-server, exposes a loopback admin API)
 
 [Service]
 Type=simple

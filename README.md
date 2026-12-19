@@ -1,6 +1,6 @@
 # sub-mesh
 
-Pool Claude and Codex subscriptions across your machines over Tailscale.
+Pool Claude, Codex, and Gemini subscriptions across your machines over Tailscale.
 
 - **`mesh-server`** runs on an always-on Linux host and serves the API and dashboard.
 - **`mesh-daemon`** runs on each machine that has subscriptions.
@@ -53,7 +53,17 @@ Add the subscriptions this machine shares. Each login opens a browser. Add
 ```sh
 meshctl login claude
 meshctl login codex
+meshctl login gemini
 ```
+
+A Gemini Workspace or Standard tier account also needs a Google Cloud
+project. Set it for the login:
+
+```sh
+GOOGLE_CLOUD_PROJECT=my-project meshctl login gemini
+```
+
+Gemini has a daily quota, which the `weekly` reserve setting applies to.
 
 Check the daemon and its accounts:
 
@@ -149,3 +159,31 @@ wire_api = "responses"
 env_key = "MESH_API_KEY"
 supports_websockets = true
 ```
+
+### Gemini CLI in T3 Code
+
+In **Settings → Providers**, add **Gemini CLI** from the ACP registry.
+Set these variables in the provider's **Environment** settings, replacing
+`mesh-host` with your server's hostname.
+
+```ini
+GOOGLE_GENAI_USE_GCA=true
+GOOGLE_CLOUD_ACCESS_TOKEN=mesh
+GOOGLE_CLOUD_PROJECT=mesh-placeholder
+CODE_ASSIST_ENDPOINT=http://mesh-host:7070/gemini
+```
+
+The token and project are placeholders. Gemini CLI needs a project when
+Google omits it during setup. The daemon supplies the account's real token
+and project when it forwards requests.
+
+On the machine running the agent, merge this into `~/.gemini/settings.json`
+so ACP uses **Log in with Google**. This setting also applies to other
+Gemini CLI sessions for that user.
+
+```json
+{ "security": { "auth": { "selectedType": "oauth-personal" } } }
+```
+
+Start a new T3 Code thread with Gemini CLI, send a prompt, and check that
+the request appears in the Mesh dashboard.

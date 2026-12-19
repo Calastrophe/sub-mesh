@@ -7,8 +7,8 @@
 //! - An error response (`4xx` or `5xx`): its first [`FAILURE_BYTES`], for the
 //!   message of the error.
 //! - A successful answer of a model endpoint, as an event stream: the data
-//!   lines, one at a time, for the token usage. A line over
-//!   [`MAX_LINE_BYTES`] is skipped.
+//!   lines for token usage. Lines are bounded by [`MAX_LINE_BYTES`].
+//!   Gemini's data lines are joined per event, up to [`MAX_EVENT_BYTES`].
 //! - A successful answer of a model endpoint, as one JSON document: its last
 //!   [`TAIL_BYTES`], for the token usage.
 //! - A successful answer of a model endpoint with no `content-type`, which
@@ -25,7 +25,7 @@ use std::mem;
 use axum::http::header::{CONTENT_ENCODING, CONTENT_TYPE};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
-use mesh_core::Provider;
+use mesh_core::{GeminiMethod, Provider};
 
 use super::usage::{Tally, error_message};
 use crate::db::Completion;
@@ -38,10 +38,13 @@ const FAILURE_BYTES: usize = 4 * 1024;
 /// the whole response, so the limit is generous.
 const MAX_LINE_BYTES: usize = 1024 * 1024;
 
+/// The largest assembled Gemini event payload, including its line breaks.
+const MAX_EVENT_BYTES: usize = MAX_LINE_BYTES;
+
 /// How much of the end of a JSON document is kept.
 const TAIL_BYTES: usize = 16 * 1024;
 
-/// The largest line buffer kept between lines.
+/// The largest buffer kept between lines or events.
 const RETAINED_LINE_BYTES: usize = 64 * 1024;
 
 /// Follows one response body for the log row of its request.
@@ -98,7 +101,10 @@ pub(super) enum Scan {
 impl Scan {
     fn events(provider: Provider) -> Scan {
         Scan::Events {
-            lines: DataLines::default(),
+            lines: DataLines {
+                event: (provider == Provider::Gemini).then(EventData::default),
+                ..DataLines::default()
+            },
             tally: Tally::new(provider),
         }
     }
@@ -255,19 +261,20 @@ fn is_model_endpoint(provider: Provider, path: &str) -> bool {
     match provider {
         Provider::Codex => matches!(path, "responses" | "responses/compact"),
         Provider::Claude => path == "v1/messages",
+        Provider::Gemini => GeminiMethod::from_path(path).is_some_and(GeminiMethod::generates),
     }
 }
 
-/// Splits an event stream into the data of its events, a line at a time.
+/// Reads data lines, optionally assembling them into SSE events.
 #[derive(Default)]
 pub(super) struct DataLines {
     line: Vec<u8>,
     overflowed: bool,
+    event: Option<EventData>,
 }
 
 impl DataLines {
-    /// Take the next bytes of the stream and pass each complete data line to
-    /// `emit`.
+    /// Take the next bytes of the stream and emit complete data.
     pub(super) fn push(&mut self, mut chunk: &[u8], emit: &mut impl FnMut(&str)) {
         while let Some(end) = chunk.iter().position(|&byte| byte == b'\n') {
             self.extend(&chunk[..end]);
@@ -280,14 +287,27 @@ impl DataLines {
     /// The stream ended: the last line may have no line break.
     pub(super) fn finish(&mut self, emit: &mut impl FnMut(&str)) {
         self.end_line(emit);
+        if let Some(event) = &mut self.event {
+            event.dispatch(emit);
+        }
     }
 
     fn extend(&mut self, bytes: &[u8]) {
         if self.overflowed {
             return;
         }
-        if self.line.len() + bytes.len() > MAX_LINE_BYTES {
+        if bytes.len() > MAX_LINE_BYTES - self.line.len() {
             self.overflowed = true;
+            if let Some(event) = &mut self.event {
+                // Keep just enough of the line header to identify oversized data.
+                let field = b"data:";
+                let prefix_len = self.line.len().min(field.len());
+                if self.line[..prefix_len] == field[..prefix_len]
+                    && bytes.starts_with(&field[prefix_len..])
+                {
+                    event.discard();
+                }
+            }
             self.line = Vec::new();
         } else {
             self.line.extend_from_slice(bytes);
@@ -295,10 +315,18 @@ impl DataLines {
     }
 
     fn end_line(&mut self, emit: &mut impl FnMut(&str)) {
-        if !self.overflowed
-            && let Some(data) = data_field(&self.line)
-        {
-            emit(data);
+        if !self.overflowed {
+            let line = self.line.strip_suffix(b"\r").unwrap_or(&self.line);
+            let data = data_field(line);
+            if let Some(event) = &mut self.event {
+                if line.is_empty() {
+                    event.dispatch(emit);
+                } else if let Some(data) = data.or_else(|| (line == b"data").then_some(&[][..])) {
+                    event.push(data);
+                }
+            } else if let Some(data) = data.and_then(|data| std::str::from_utf8(data).ok()) {
+                emit(data);
+            }
         }
         self.overflowed = false;
         self.line.clear();
@@ -309,11 +337,49 @@ impl DataLines {
 }
 
 /// The value of a `data:` line, without its line break.
-fn data_field(line: &[u8]) -> Option<&str> {
-    let line = line.strip_suffix(b"\r").unwrap_or(line);
+fn data_field(line: &[u8]) -> Option<&[u8]> {
     let value = line.strip_prefix(b"data:")?;
-    let value = value.strip_prefix(b" ").unwrap_or(value);
-    std::str::from_utf8(value).ok()
+    Some(value.strip_prefix(b" ").unwrap_or(value))
+}
+
+/// Joins Gemini data fields until a blank line or EOF. An oversized payload
+/// stays discarded until its event ends so a later line cannot count on its own.
+#[derive(Default)]
+struct EventData {
+    bytes: Vec<u8>,
+    discarded: bool,
+}
+
+impl EventData {
+    fn push(&mut self, data: &[u8]) {
+        if self.discarded {
+            return;
+        }
+        if data.len() >= MAX_EVENT_BYTES - self.bytes.len() {
+            self.discard();
+            return;
+        }
+        self.bytes.extend_from_slice(data);
+        self.bytes.push(b'\n');
+    }
+
+    fn discard(&mut self) {
+        self.bytes = Vec::new();
+        self.discarded = true;
+    }
+
+    fn dispatch(&mut self, emit: &mut impl FnMut(&str)) {
+        if let Some(payload) = self.bytes.strip_suffix(b"\n")
+            && let Ok(data) = std::str::from_utf8(payload)
+        {
+            emit(data);
+        }
+        self.discarded = false;
+        self.bytes.clear();
+        if self.bytes.capacity() > RETAINED_LINE_BYTES {
+            self.bytes = Vec::new();
+        }
+    }
 }
 
 /// The end of a body, at least the last [`TAIL_BYTES`] of it.

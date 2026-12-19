@@ -14,15 +14,19 @@ use crate::{Credentials, jwt, usage};
 
 pub(crate) const APP: OAuthApp = OAuthApp {
     client_id: "app_EMoamEEZ73f0CkXaXp7hrann",
+    client_secret: None,
     scope: "openid email profile offline_access",
     refresh_scope: None,
+    callback_host: "localhost",
     callback_path: "/auth/callback",
+    manual_redirect_uri: None,
     extra_authorize_params: &[
         ("prompt", "login"),
         ("id_token_add_organizations", "true"),
         ("codex_cli_simplified_flow", "true"),
     ],
     exchange_encoding: Encoding::Form,
+    refresh_encoding: Encoding::Json,
     exchange_sends_state: false,
 };
 

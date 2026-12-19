@@ -176,6 +176,6 @@ fn rejects_bad_models_table() {
     assert!(parse_err("claude = [\"bad pattern\"]").contains("bad pattern"));
     assert!(parse_err("claude = []").contains("empty"));
     assert!(parse_err("claude = [\"\"]").contains("empty"));
-    assert!(parse_err("gemini = [\"*\"]").contains("gemini"));
+    assert!(parse_err("openai = [\"*\"]").contains("openai"));
     assert!(parse_err("claude = \"claude-*\"").contains("sequence"));
 }

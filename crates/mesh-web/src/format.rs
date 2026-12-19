@@ -4,7 +4,7 @@ use std::fmt::Display;
 
 use chrono::{DateTime, Duration, TimeZone, Utc};
 use mesh_core::api::{SettingName, SettingValue, Subscription};
-use mesh_core::{Window, WindowClass};
+use mesh_core::{Provider, Window, WindowClass};
 
 const MASK: &str = "•••";
 
@@ -226,9 +226,24 @@ pub fn class_name(class: WindowClass) -> &'static str {
     }
 }
 
-/// Human name of a window.
+/// Human name of a window. Gemini's one-day window is on the weekly
+/// reserve but is named for its length.
 pub fn window_label(window: &Window) -> &'static str {
+    if window.duration_minutes == Some(DAY_MINUTES) {
+        return "Daily";
+    }
     class_name(window.class())
+}
+
+const DAY_MINUTES: u32 = 24 * 60;
+
+/// Human name of `provider`'s window on the weekly reserve. Gemini's is its
+/// daily quota.
+pub fn weekly_name(provider: Provider) -> &'static str {
+    match provider {
+        Provider::Codex | Provider::Claude => "Weekly",
+        Provider::Gemini => "Daily",
+    }
 }
 
 #[cfg(test)]
@@ -373,5 +388,15 @@ mod tests {
     fn window_names_follow_the_class() {
         assert_eq!(class_name(WindowClass::FiveHour), "5-hour");
         assert_eq!(class_name(WindowClass::Weekly), "Weekly");
+        let mut window = Window {
+            id: "daily".to_owned(),
+            duration_minutes: Some(1440),
+            used: 0.0,
+            resets_at: None,
+            limited: false,
+        };
+        assert_eq!(window_label(&window), "Daily");
+        window.duration_minutes = Some(10_080);
+        assert_eq!(window_label(&window), "Weekly");
     }
 }

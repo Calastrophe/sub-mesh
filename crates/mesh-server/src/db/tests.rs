@@ -532,7 +532,7 @@ fn unreadable_request_rows_are_skipped() {
     let db = Db::open_in_memory().unwrap();
     db.record_request(&request_record(1, t0()), &[]).unwrap();
     let mut bad = request_record(2, t0());
-    bad.provider = "gemini".to_owned();
+    bad.provider = "openai".to_owned();
     db.record_request(&bad, &[]).unwrap();
     let recent = db.recent_requests_of_anyone(10).unwrap();
     assert_eq!(ids(&recent), [1]);

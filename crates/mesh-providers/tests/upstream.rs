@@ -11,6 +11,10 @@ fn bases() {
         upstream_base(Provider::Codex).as_str(),
         "https://chatgpt.com/backend-api/codex/"
     );
+    assert_eq!(
+        upstream_base(Provider::Gemini).as_str(),
+        "https://cloudcode-pa.googleapis.com/"
+    );
 }
 
 #[test]
@@ -36,6 +40,14 @@ fn maps_consumer_paths_to_upstream_urls() {
         url(Provider::Codex, "/models?client_version=1.2.3"),
         "https://chatgpt.com/backend-api/codex/models?client_version=1.2.3"
     );
+    assert_eq!(
+        url(Provider::Gemini, "/v1internal:generateContent"),
+        "https://cloudcode-pa.googleapis.com/v1internal:generateContent"
+    );
+    assert_eq!(
+        url(Provider::Gemini, "v1internal:streamGenerateContent?alt=sse"),
+        "https://cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse"
+    );
 }
 
 #[test]
@@ -59,6 +71,10 @@ fn rejects_paths_that_escape_the_base() {
             "v1/mess ages",
             "v1/messages\r\nHost: evil.example",
             "evil.example:443/x",
+            "evil.example:443",
+            "https:",
+            "v1internal:generateContent/../../x",
+            "v1internal:%2e%2e",
         ] {
             assert!(
                 upstream_url(provider, bad).is_err(),
@@ -79,6 +95,21 @@ fn codex_cannot_reach_account_routes() {
             upstream_url(Provider::Codex, bad).is_err(),
             "{bad:?} should be rejected"
         );
+    }
+}
+
+#[test]
+fn only_gemini_takes_a_custom_method_path() {
+    let url = upstream_url(Provider::Gemini, "v1internal:loadCodeAssist").unwrap();
+    assert_eq!(url.origin(), upstream_base(Provider::Gemini).origin());
+    assert_eq!(url.path(), "/v1internal:loadCodeAssist");
+    for provider in [Provider::Codex, Provider::Claude] {
+        for path in ["v1internal:loadCodeAssist", "/v1internal:generateContent"] {
+            assert!(
+                upstream_url(provider, path).is_err(),
+                "{provider}: {path:?} should be rejected"
+            );
+        }
     }
 }
 

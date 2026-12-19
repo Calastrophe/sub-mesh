@@ -2,7 +2,7 @@ use chrono::{DateTime, Utc};
 use mesh_core::Provider;
 use mesh_providers::{Credentials, Endpoints, ProviderError, poll_usage_with};
 use serde_json::json;
-use wiremock::matchers::{header, method, path};
+use wiremock::matchers::{body_json, header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 fn credentials() -> Credentials {
@@ -12,6 +12,7 @@ fn credentials() -> Credentials {
         expires_at: None,
         chatgpt_account_id: Some("acct-9".to_owned()),
         email: None,
+        gemini_project_id: Some("proj-1".to_owned()),
     }
 }
 
@@ -101,6 +102,53 @@ async fn claude_usage_sends_the_oauth_beta_and_no_api_key() {
     let requests = server.received_requests().await.unwrap();
     assert!(!requests[0].headers.contains_key("x-api-key"));
     assert!(!requests[0].headers.contains_key("chatgpt-account-id"));
+}
+
+#[tokio::test]
+async fn gemini_usage_posts_the_project_and_keeps_the_fullest_bucket() {
+    let server = MockServer::start().await;
+    let body = json!({"buckets": [
+        {"modelId": "gemini-3-pro-preview", "tokenType": "REQUESTS",
+         "remainingFraction": 0.1, "resetTime": "2023-11-15T00:00:00Z"},
+        {"modelId": "gemini-3-flash-preview", "tokenType": "REQUESTS",
+         "remainingFraction": 0.6, "resetTime": "2023-11-15T01:00:00Z"},
+    ]});
+    Mock::given(method("POST"))
+        .and(path("/v1internal:retrieveUserQuota"))
+        .and(header("authorization", "Bearer access-token"))
+        .and(body_json(json!({"project": "proj-1"})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(&body))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let endpoints = endpoints(Provider::Gemini, &server, "/v1internal:retrieveUserQuota");
+
+    let usage = poll_usage_with(&reqwest::Client::new(), &credentials(), &endpoints, now())
+        .await
+        .unwrap();
+    assert_eq!(usage.raw, body);
+    assert_eq!(usage.windows.len(), 1);
+    assert_eq!(usage.windows[0].id, "daily");
+    assert!((usage.windows[0].used - 0.4).abs() < 1e-9);
+    assert_eq!(
+        usage.windows[0].resets_at,
+        DateTime::from_timestamp(1_700_010_000, 0)
+    );
+    let requests = server.received_requests().await.unwrap();
+    assert!(!requests[0].headers.contains_key("chatgpt-account-id"));
+}
+
+#[tokio::test]
+async fn gemini_usage_without_a_project_sends_nothing() {
+    let server = MockServer::start().await;
+    let endpoints = endpoints(Provider::Gemini, &server, "/v1internal:retrieveUserQuota");
+    let mut credentials = credentials();
+    credentials.gemini_project_id = None;
+    let error = poll_usage_with(&reqwest::Client::new(), &credentials, &endpoints, now())
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("log in again"), "{error}");
+    assert!(server.received_requests().await.unwrap().is_empty());
 }
 
 #[tokio::test]

@@ -11,6 +11,8 @@ use crate::ProviderError;
 static CODEX_UPSTREAM: LazyLock<Url> =
     LazyLock::new(|| parse("https://chatgpt.com/backend-api/codex/"));
 static CLAUDE_UPSTREAM: LazyLock<Url> = LazyLock::new(|| parse("https://api.anthropic.com/"));
+static GEMINI_UPSTREAM: LazyLock<Url> =
+    LazyLock::new(|| parse("https://cloudcode-pa.googleapis.com/"));
 
 fn parse(url: &str) -> Url {
     Url::parse(url).expect("built-in URL is valid")
@@ -21,6 +23,7 @@ pub(crate) fn upstream_base(provider: Provider) -> &'static Url {
     match provider {
         Provider::Codex => &CODEX_UPSTREAM,
         Provider::Claude => &CLAUDE_UPSTREAM,
+        Provider::Gemini => &GEMINI_UPSTREAM,
     }
 }
 
@@ -39,9 +42,10 @@ pub struct Endpoints {
     /// Usage endpoint polled by `poll_usage`.
     pub usage_url: Url,
     /// Base that consumer paths are joined onto. See [`crate::upstream_base`].
+    /// Gemini login also finds the account's project under it.
     pub upstream_base: Url,
-    /// Port of the local login callback server. The provider's OAuth client
-    /// only allows its fixed port; `0` picks any free port (tests).
+    /// Port of the local login callback server. Codex and Claude only allow
+    /// their fixed port; `0` picks any free port (Gemini, tests).
     pub callback_port: u16,
 }
 
@@ -61,6 +65,12 @@ impl Endpoints {
                 "https://api.anthropic.com/api/oauth/usage",
                 54545,
             ),
+            Provider::Gemini => (
+                "https://accounts.google.com/o/oauth2/v2/auth",
+                "https://oauth2.googleapis.com/token",
+                "https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuota",
+                0,
+            ),
         };
         Endpoints {
             provider,
@@ -75,14 +85,23 @@ impl Endpoints {
     /// Join a consumer path and query onto [`Endpoints::upstream_base`].
     /// See [`crate::upstream_url`].
     pub fn upstream_url(&self, path_and_query: &str) -> Result<Url, ProviderError> {
-        join_upstream(&self.upstream_base, path_and_query)
+        join_upstream(self.provider, &self.upstream_base, path_and_query)
     }
 }
 
 /// Join `path_and_query` onto `base`, refusing anything that could leave
 /// the base: absolute URLs, `//host`, backslashes, `.`/`..` segments (also
 /// percent-encoded), encoded separators, fragments, and control characters.
-pub(crate) fn join_upstream(base: &Url, path_and_query: &str) -> Result<Url, ProviderError> {
+///
+/// A `:` in the first segment is refused, except where `provider` allows
+/// it (see [`Provider::allows_first_segment`]). The path is joined as
+/// `./<path>` so that such a segment is never read as a scheme; the origin
+/// and prefix check after the join is what keeps it under `base`.
+pub(crate) fn join_upstream(
+    provider: Provider,
+    base: &Url,
+    path_and_query: &str,
+) -> Result<Url, ProviderError> {
     let refuse = |why: &str| ProviderError::Other(format!("refusing upstream path: {why}"));
 
     if path_and_query
@@ -101,7 +120,7 @@ pub(crate) fn join_upstream(base: &Url, path_and_query: &str) -> Result<Url, Pro
     if path
         .split('/')
         .next()
-        .is_some_and(|first| first.contains(':'))
+        .is_some_and(|first| !provider.allows_first_segment(first))
     {
         return Err(refuse("it looks like an absolute URL"));
     }
@@ -122,7 +141,7 @@ pub(crate) fn join_upstream(base: &Url, path_and_query: &str) -> Result<Url, Pro
         base.set_path(&with_slash);
     }
     let joined = base
-        .join(relative)
+        .join(&format!("./{relative}"))
         .map_err(|error| refuse(&error.to_string()))?;
     let stays_inside = joined.origin() == base.origin() && joined.path().starts_with(base.path());
     if !stays_inside {
@@ -138,7 +157,29 @@ mod tests {
     #[test]
     fn joins_under_a_base_prefix_without_a_trailing_slash() {
         let base = Url::parse("https://example.test/prefix").unwrap();
-        let url = join_upstream(&base, "a/b").unwrap();
+        let url = join_upstream(Provider::Claude, &base, "a/b").unwrap();
         assert_eq!(url.as_str(), "https://example.test/prefix/a/b");
+    }
+
+    #[test]
+    fn a_gemini_method_segment_is_a_path_not_a_scheme() {
+        let base = Url::parse("https://example.test/prefix/").unwrap();
+        let url = join_upstream(Provider::Gemini, &base, "v1internal:countTokens?x=1").unwrap();
+        assert_eq!(
+            url.as_str(),
+            "https://example.test/prefix/v1internal:countTokens?x=1"
+        );
+        for bad in [
+            "http:evil",
+            "v1:a",
+            "v1internal:a:b",
+            "v1internal:",
+            "x:1.2",
+        ] {
+            assert!(
+                join_upstream(Provider::Gemini, &base, bad).is_err(),
+                "{bad}"
+            );
+        }
     }
 }

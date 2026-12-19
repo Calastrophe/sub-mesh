@@ -22,7 +22,7 @@ fn used_text(aggregate: &Aggregate) -> String {
     }
 }
 
-/// The aggregate of a provider's weekly window.
+/// The aggregate of a provider's weekly window, or Gemini's daily one.
 #[component]
 pub fn ProviderCard(provider: Provider) -> impl IntoView {
     let store = use_store();
@@ -42,7 +42,7 @@ pub fn ProviderCard(provider: Provider) -> impl IntoView {
                     <strong>{provider_name(provider)}</strong>
                     <span class="muted card-count">{plural(summary.subscriptions)}</span>
                 </div>
-                <div class="card-label">"Weekly limit"</div>
+                <div class="card-label">{format!("{} limit", format::weekly_name(provider))}</div>
                 <div class="card-big">
                     <span class="big">{weekly_used}</span>
                     <span class="of">{format!("of {}00%", summary.subscriptions.max(1))}</span>

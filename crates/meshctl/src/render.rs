@@ -218,7 +218,10 @@ pub fn render_status(status: &AdminStatus, now: DateTime<Utc>) -> String {
     let mut out = table(&rows, &[], "");
 
     if status.accounts.is_empty() {
-        out.push_str("\nNo accounts. Run `meshctl login codex` or `meshctl login claude`.\n");
+        out.push_str(
+            "\nNo accounts. Run `meshctl login codex`, `meshctl login claude`, \
+             or `meshctl login gemini`.\n",
+        );
         return out;
     }
     for account in &status.accounts {
@@ -392,11 +395,11 @@ claude-ab12  claude  me@example.com  active
         let claude = ModelAllowlist::new(["claude-sonnet-*", "claude-haiku-*"]).unwrap();
         assert_eq!(
             format_default_models(&[(Provider::Claude, claude)]),
-            "default models:\n  codex:   all\n  claude:  claude-sonnet-*, claude-haiku-*\n"
+            "default models:\n  codex:   all\n  claude:  claude-sonnet-*, claude-haiku-*\n  gemini:  all\n"
         );
         assert_eq!(
             format_default_models(&[]),
-            "default models:\n  codex:   all\n  claude:  all\n"
+            "default models:\n  codex:   all\n  claude:  all\n  gemini:  all\n"
         );
         assert_eq!(format_models(None), "all");
     }

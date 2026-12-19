@@ -5,12 +5,13 @@ use mesh_core::api::Subscription;
 use mesh_core::{AccountId, Provider, Window, WindowClass};
 
 /// Providers in display order.
-pub const PROVIDERS: [Provider; 2] = [Provider::Claude, Provider::Codex];
+pub const PROVIDERS: [Provider; 3] = [Provider::Claude, Provider::Codex, Provider::Gemini];
 
 pub fn provider_name(provider: Provider) -> &'static str {
     match provider {
         Provider::Claude => "Claude",
         Provider::Codex => "Codex",
+        Provider::Gemini => "Gemini",
     }
 }
 
@@ -265,9 +266,10 @@ mod tests {
         let subs = mock::overview().subscriptions;
         let claude = Filter::Only(Provider::Claude).count(&subs);
         let codex = Filter::Only(Provider::Codex).count(&subs);
+        let gemini = Filter::Only(Provider::Gemini).count(&subs);
         assert_eq!(Filter::All.count(&subs), subs.len());
-        assert_eq!(claude + codex, subs.len());
-        assert_eq!(Filter::All.providers().count(), 2);
+        assert_eq!(claude + codex + gemini, subs.len());
+        assert_eq!(Filter::All.providers().count(), 3);
         assert_eq!(
             Filter::Only(Provider::Codex)
                 .providers()

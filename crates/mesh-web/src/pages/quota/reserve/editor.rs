@@ -15,12 +15,14 @@ static NEXT_FIELD: AtomicU32 = AtomicU32::new(0);
 /// or weekly fields fall back to the default, which they show greyed out; "Reset to default" clears the
 /// subscription's own reserve so the daemon default applies again. With
 /// `five_hour` false the provider has no 5-hour limit: the field is hidden
-/// and the stored 5-hour value is kept as it is.
+/// and the stored 5-hour value is kept as it is. `weekly_name` labels the
+/// weekly field, which is Gemini's daily limit.
 #[component]
 pub fn ReserveEditor(
     id: AccountId,
     initial: ReserveConfig,
     five_hour: bool,
+    weekly_name: &'static str,
     on_close: Callback<()>,
 ) -> impl IntoView {
     let store = use_store();
@@ -110,7 +112,7 @@ pub fn ReserveEditor(
             <div class="editor-fields">
                 {field("Default", default, true)}
                 {five_hour.then(|| field("5-hour", five_hour_text, false))}
-                {field("Weekly", weekly, false)}
+                {field(weekly_name, weekly, false)}
             </div>
             {move || error.get().map(|message| view! { <p class="editor-error" role="alert">{message}</p> })}
             <div class="editor-buttons">

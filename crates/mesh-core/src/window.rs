@@ -2,11 +2,11 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 /// One usage window reported by a provider: Claude's `five_hour` or
-/// `seven_day`, or Codex's `primary` or `secondary`.
+/// `seven_day`, Codex's `primary` or `secondary`, or Gemini's `daily`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Window {
     /// Stable provider-specific id: `"five_hour"`, `"seven_day"`,
-    /// `"primary"`, or `"secondary"`.
+    /// `"primary"`, `"secondary"`, or `"daily"`.
     pub id: String,
     /// Length of the window in minutes, when known.
     pub duration_minutes: Option<u32>,
@@ -54,7 +54,8 @@ impl Window {
 /// short one when its length is known and at most six hours. Every other
 /// window, including one of unknown length, is the long one. That keeps a
 /// Codex window of any length (a weekly window, or a longer one on some
-/// plans) on the weekly reserve, with no duration cutoff to maintain.
+/// plans), and Gemini's daily window, on the weekly reserve, with no
+/// duration cutoff to maintain.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WindowClass {

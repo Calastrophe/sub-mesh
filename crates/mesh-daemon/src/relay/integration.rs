@@ -20,6 +20,7 @@ use wiremock::matchers::{body_partial_json, header, method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use crate::state::AppState;
+use crate::state::tests::stored;
 use crate::tunnel::testing::{Reply, TestServer, Tunnel, WAIT, daemon_state};
 
 struct Relay {
@@ -657,4 +658,212 @@ async fn a_claude_throttle_flags_no_window() {
     state.stop_background().await;
     upstream.verify().await;
     let _ = std::fs::remove_dir_all(&state.settings.data_dir);
+}
+
+/// A daemon with one Gemini account, `gemini-1`, whose stored project is
+/// `project`, relaying to `upstream`.
+async fn gemini_relay(
+    name: &str,
+    upstream: &MockServer,
+    project: Option<&str>,
+) -> (Arc<AppState>, Tunnel) {
+    let base = upstream.uri();
+    let server = TestServer::start().await;
+    let state = daemon_state(
+        name,
+        &server.url,
+        "",
+        &format!(
+            r#"
+            [endpoints.gemini]
+            upstream_base = "{base}"
+            token_url = "{base}/tokens"
+            usage_url = "{base}/usage"
+            "#
+        ),
+        true,
+    );
+    let mut account = stored("gemini-1", Provider::Gemini);
+    account.credentials.gemini_project_id = project.map(str::to_owned);
+    TokenStore::new(state.settings.accounts_dir())
+        .save(&account)
+        .unwrap();
+    state.reload().await.unwrap();
+    (state.clone(), Tunnel::connect(&state, server).await)
+}
+
+/// Answer the quota poll with one model at 60% left.
+async fn mock_gemini_quota(upstream: &MockServer) {
+    Mock::given(method("POST"))
+        .and(path("/usage"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({"buckets": [{
+                "remainingFraction": 0.6,
+                "resetTime": "2099-01-01T00:00:00Z",
+                "modelId": "gemini-3-flash-preview",
+            }]})),
+        )
+        .mount(upstream)
+        .await;
+}
+
+#[tokio::test]
+async fn gemini_requests_carry_the_account_project_and_a_429_flags_no_window() {
+    let upstream = MockServer::start().await;
+    mock_gemini_quota(&upstream).await;
+    Mock::given(method("POST"))
+        .and(path("/v1internal:generateContent"))
+        .and(header("authorization", "Bearer access"))
+        .and(wiremock::matchers::body_json(json!({
+            "model": "gemini-3-flash-preview",
+            "project": "account-project",
+            "request": {"contents": [], "session_id": "s-1"},
+        })))
+        .respond_with(ResponseTemplate::new(429).set_body_json(json!({
+            "error": {"code": 429, "message": "quota", "status": "RESOURCE_EXHAUSTED"}
+        })))
+        .expect(1)
+        .mount(&upstream)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1internal:loadCodeAssist"))
+        .and(wiremock::matchers::body_json(json!({
+            "cloudaicompanionProject": "account-project",
+            "metadata": {"pluginType": "GEMINI", "duetProject": "account-project"},
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+        .expect(1)
+        .mount(&upstream)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1internal:countTokens"))
+        .and(wiremock::matchers::body_json(json!({
+            "request": {"model": "gemini-2.5-pro", "contents": []},
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"totalTokens": 1})))
+        .expect(1)
+        .mount(&upstream)
+        .await;
+    let (state, tunnel) = gemini_relay("relay-gemini", &upstream, Some("account-project")).await;
+    let daily = || {
+        state.daemon_report().accounts[0]
+            .windows
+            .iter()
+            .find(|window| window.id == "daily")
+            .cloned()
+    };
+    tokio::time::timeout(WAIT, async {
+        while daily().is_none() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the quota poll reports the daily window");
+
+    let response = tunnel
+        .request(Method::POST, "/relay/gemini-1/v1internal:generateContent")
+        .header("authorization", "Bearer mesh")
+        .body(
+            r#"{"model":"gemini-3-flash-preview","project":"consumer-project",
+                "request":{"contents":[],"session_id":"s-1"},
+                "enabled_credit_types":["GOOGLE_ONE_AI"]}"#,
+        )
+        .send()
+        .await;
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_ne!(response.headers()[HEADROOM_HEADER], "deny");
+    let daily = daily().expect("the daily window survives the 429");
+    assert!(!daily.limited);
+    assert!((daily.used - 0.4).abs() < 1e-9, "{daily:?}");
+
+    let id = "gemini-1".parse().unwrap();
+    state
+        .set_account_models(&id, Some(ModelAllowlist::new(["gemini-3-*"]).unwrap()))
+        .unwrap();
+    let response = tunnel
+        .request(Method::POST, "/relay/gemini-1/v1internal:loadCodeAssist")
+        .body(r#"{"metadata":{"pluginType":"GEMINI"}}"#)
+        .send()
+        .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "setup calls name no model and pass an allowlist"
+    );
+    let response = tunnel
+        .request(Method::POST, "/relay/gemini-1/v1internal:countTokens")
+        .body(r#"{"request":{"model":"gemini-2.5-pro","contents":[]}}"#)
+        .send()
+        .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "a token count takes no project and passes an allowlist"
+    );
+    let response = tunnel
+        .request(Method::POST, "/relay/gemini-1/v1internal:generateContent")
+        .body(r#"{"model":"gemini-2.5-pro","request":{}}"#)
+        .send()
+        .await;
+    assert_eq!(response.headers()[DENIED_HEADER], DENIED_MODEL);
+    state.set_account_models(&id, None).unwrap();
+
+    let response = tunnel
+        .request(Method::POST, "/relay/gemini-1/v1internal:generateContent")
+        .header("content-encoding", "gzip")
+        .body(r#"{"project":"consumer-project"}"#)
+        .send()
+        .await;
+    assert_eq!(response.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    let response = tunnel
+        .request(Method::POST, "/relay/gemini-1/v1internal:generateContent")
+        .body(r#"{"project":"consumer-project""#)
+        .send()
+        .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let response = tunnel
+        .request(Method::POST, "/relay/gemini-1/v1internal:onboardUser")
+        .body(r#"{"tierId":"free-tier"}"#)
+        .send()
+        .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+    state.stop_background().await;
+    upstream.verify().await;
+    let _ = std::fs::remove_dir_all(&state.settings.data_dir);
+}
+
+#[tokio::test]
+async fn a_gemini_account_without_a_project_is_refused_locally() {
+    let upstream = MockServer::start().await;
+    mock_gemini_quota(&upstream).await;
+    Mock::given(method("POST"))
+        .and(path("/v1internal:generateContent"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&upstream)
+        .await;
+    for (project, name) in [
+        (None, "relay-gemini-none"),
+        (Some(""), "relay-gemini-empty"),
+    ] {
+        let (state, tunnel) = gemini_relay(name, &upstream, project).await;
+        let response = tunnel
+            .request(Method::POST, "/relay/gemini-1/v1internal:generateContent")
+            .body(r#"{"model":"gemini-3-flash-preview","project":"consumer-project"}"#)
+            .send()
+            .await;
+        assert_eq!(
+            response.status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{project:?}"
+        );
+        assert!(
+            response.text().await.contains("log in again"),
+            "{project:?}"
+        );
+        state.stop_background().await;
+        let _ = std::fs::remove_dir_all(&state.settings.data_dir);
+    }
+    upstream.verify().await;
 }

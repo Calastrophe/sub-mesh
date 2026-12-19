@@ -15,6 +15,7 @@ mod claude;
 mod codex;
 mod credentials;
 mod endpoints;
+mod gemini;
 mod jwt;
 mod login;
 mod oauth;
@@ -61,6 +62,10 @@ pub struct LoginOptions {
 /// stderr, waits for the callback (or a pasted code), exchanges the code, and
 /// returns a new account with a fresh id. Does not save it.
 ///
+/// A Gemini login also finds the account's Google Cloud project: the one
+/// Code Assist names, else `GOOGLE_CLOUD_PROJECT`. It fails when there is
+/// none.
+///
 /// The wait ends after [`LOGIN_TIMEOUT`].
 pub async fn login(
     provider: Provider,
@@ -106,22 +111,25 @@ pub fn upstream_base(provider: Provider) -> Url {
 /// backslashes, `.` or `..` segments (also percent-encoded), encoded path
 /// separators, fragments, spaces, and control characters.
 pub fn upstream_url(provider: Provider, path_and_query: &str) -> Result<Url, ProviderError> {
-    endpoints::join_upstream(endpoints::upstream_base(provider), path_and_query)
+    endpoints::join_upstream(provider, endpoints::upstream_base(provider), path_and_query)
 }
 
 /// Remove any consumer auth headers and insert this account's.
 ///
 /// Claude: `Authorization: Bearer`, no `x-api-key`, and `oauth-2025-04-20`
 /// added to `anthropic-beta`. Codex: `Authorization: Bearer` and
-/// `ChatGPT-Account-ID`. Every other header is left as it is.
+/// `ChatGPT-Account-ID`. Gemini: `Authorization: Bearer`. Every other
+/// header is left as it is.
 pub fn apply_auth(provider: Provider, credentials: &Credentials, headers: &mut HeaderMap) {
     match provider {
         Provider::Codex => codex::apply_auth(credentials, headers),
         Provider::Claude => claude::apply_auth(credentials, headers),
+        Provider::Gemini => gemini::apply_auth(credentials, headers),
     }
 }
 
-/// Windows found in upstream response headers. Empty when there are none.
+/// Windows found in upstream response headers. Empty when there are none,
+/// and always for Gemini, which sends no quota headers.
 pub fn parse_rate_limit_headers(
     provider: Provider,
     headers: &HeaderMap,
@@ -130,6 +138,7 @@ pub fn parse_rate_limit_headers(
     match provider {
         Provider::Codex => codex::parse_rate_limit_headers(headers, now),
         Provider::Claude => claude::parse_rate_limit_headers(headers),
+        Provider::Gemini => Vec::new(),
     }
 }
 

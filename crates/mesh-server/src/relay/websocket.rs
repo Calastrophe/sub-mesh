@@ -307,7 +307,7 @@ fn hooks(provider: Provider, tally: Arc<Mutex<Tally>>) -> FrameHooks {
         tally.lock().expect("tally mutex poisoned").event(text);
         match provider {
             Provider::Codex => without_models_etag(text),
-            Provider::Claude => None,
+            Provider::Claude | Provider::Gemini => None,
         }
     })
 }

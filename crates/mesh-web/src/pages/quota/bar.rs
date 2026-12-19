@@ -1,6 +1,6 @@
 use chrono::{DateTime, Local, Utc};
 use leptos::prelude::*;
-use mesh_core::{Window, WindowClass};
+use mesh_core::{Provider, Window, WindowClass};
 
 use crate::format;
 use crate::level::Level;
@@ -51,11 +51,15 @@ pub fn window_bar(window: &Window, reserve: f64, now: DateTime<Utc>) -> impl Int
 }
 
 /// The cell of a window the subscription does not report: blank for a plan
-/// without a 5-hour limit, and a note for a weekly limit not yet known.
-pub fn no_window(class: WindowClass) -> impl IntoView {
+/// without a 5-hour limit, and a note for a weekly (Gemini: daily) limit
+/// not yet known.
+pub fn no_window(class: WindowClass, provider: Provider) -> impl IntoView {
     let text = match class {
         WindowClass::FiveHour => None,
-        WindowClass::Weekly => Some("No weekly data"),
+        WindowClass::Weekly => Some(format!(
+            "No {} data",
+            format::weekly_name(provider).to_lowercase()
+        )),
     };
     view! {
         <div class="win win-none">

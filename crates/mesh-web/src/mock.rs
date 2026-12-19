@@ -124,7 +124,7 @@ const fn usage_spec(
     }
 }
 
-const USAGE_SPECS: [UsageSpec; 16] = [
+const USAGE_SPECS: [UsageSpec; 19] = [
     usage_spec("claude-3f9a01", ME, "claude-opus-5-5", 410, 93, 12, 1),
     usage_spec("claude-3f9a01", ME, "claude-sonnet-5-5", 980, 91, 4, 1),
     usage_spec("claude-3f9a01", BOB, "claude-opus-5-5", 140, 88, 95, 24),
@@ -141,6 +141,17 @@ const USAGE_SPECS: [UsageSpec; 16] = [
     usage_spec("codex-1a2b3c", BOB, "gpt-6-luna", 340, 48, 55, 24),
     usage_spec("codex-1a2b3c", CAROL, "gpt-6-luna", 520, 52, 210, 24),
     usage_spec("codex-1a2b3c", CAROL, "gpt-6.1-sol", 40, 60, 1800, 168),
+    usage_spec("gemini-2c4e6a", ME, "gemini-3-pro-preview", 120, 40, 33, 5),
+    usage_spec("gemini-2c4e6a", ME, "gemini-3-flash-preview", 380, 35, 8, 5),
+    usage_spec(
+        "gemini-2c4e6a",
+        CAROL,
+        "gemini-3-flash-preview",
+        150,
+        30,
+        260,
+        24,
+    ),
 ];
 
 /// The tokens one request of `model` uses on average, as input and output.
@@ -150,6 +161,8 @@ fn average_request(model: &str) -> (u64, u64) {
         m if m.contains("sonnet") => (31_000, 1_000),
         m if m.contains("haiku") => (14_000, 600),
         m if m.contains("luna") => (24_000, 1_300),
+        m if m.contains("flash") => (20_000, 900),
+        m if m.contains("gemini") => (38_000, 1_500),
         _ => (52_000, 2_600),
     }
 }
@@ -157,6 +170,8 @@ fn average_request(model: &str) -> (u64, u64) {
 fn usage_row(index: usize, spec: &UsageSpec, hours: u32, now: DateTime<Utc>) -> UsageRow {
     let provider = if spec.account.starts_with("claude") {
         Provider::Claude
+    } else if spec.account.starts_with("gemini") {
+        Provider::Gemini
     } else {
         Provider::Codex
     };
@@ -175,10 +190,10 @@ fn usage_row(index: usize, spec: &UsageSpec, hours: u32, now: DateTime<Utc>) -> 
             0
         },
         output,
-        reasoning: if provider == Provider::Codex {
-            output * 38 / 100
-        } else {
-            0
+        reasoning: match provider {
+            Provider::Codex => output * 38 / 100,
+            Provider::Gemini => output * 25 / 100,
+            Provider::Claude => 0,
         },
     };
     let age = ((spec.minutes_ago as f64 * scale).round() as i64).max(1);
@@ -264,6 +279,18 @@ impl Rng {
         }
     }
 
+    fn gemini_usage(&mut self) -> TokenUsage {
+        let input = 4_000 + self.below(40_000);
+        let output = 100 + self.below(2_000);
+        TokenUsage {
+            input,
+            cache_read: input * self.below(50) / 100,
+            cache_write: 0,
+            output,
+            reasoning: output * self.below(40) / 100,
+        }
+    }
+
     fn codex_usage(&mut self, responses: u64) -> TokenUsage {
         let input = (3_000 + self.below(30_000)) * responses;
         let output = (150 + self.below(2_500)) * responses;
@@ -285,6 +312,7 @@ fn log_entry(index: i64, now: DateTime<Utc>, subs: &[Subscription]) -> LogEntry 
     let provider = match index {
         1 | 4 | 5 | 7 => Provider::Claude,
         0 | 2 | 3 | 9 => Provider::Codex,
+        6 | 13 => Provider::Gemini,
         _ if claude_share => Provider::Claude,
         _ => Provider::Codex,
     };
@@ -313,6 +341,11 @@ fn log_entry(index: i64, now: DateTime<Utc>, subs: &[Subscription]) -> LogEntry 
             &CLAUDE_MODELS[..3],
         ),
         Provider::Codex => ("responses", "codex_cli_rs/0.9.1", &CODEX_MODELS[..3]),
+        Provider::Gemini => (
+            "v1internal:streamGenerateContent",
+            "GeminiCLI/0.21.0/gemini-3-pro-preview (linux; x64)",
+            &GEMINI_MODELS[..3],
+        ),
     };
     let mut entry = LogEntry {
         id: LOG_LEN - index,
@@ -419,6 +452,11 @@ fn log_entry(index: i64, now: DateTime<Utc>, subs: &[Subscription]) -> LogEntry 
             entry.usage = Some(rng.codex_usage(1));
             entry.duration_ms = Some(entry.latency_ms + 500 + rng.below(20_000));
         }
+        (_, Provider::Gemini, _) => {
+            entry.session = Some(rng.session());
+            entry.usage = Some(rng.gemini_usage());
+            entry.duration_ms = Some(entry.latency_ms + 300 + rng.below(15_000));
+        }
         (_, Provider::Claude, _) => {
             entry.session = (rng.below(3) != 0).then(|| rng.session());
             entry.usage = Some(rng.claude_usage());
@@ -497,6 +535,11 @@ const CLAUDE_MODELS: [&str; 5] = [
     "claude-opus-4-5",
     "claude-sonnet-4-5",
 ];
+const GEMINI_MODELS: [&str; 3] = [
+    "gemini-3-pro-preview",
+    "gemini-3-flash-preview",
+    "gemini-2.5-flash-lite",
+];
 const CODEX_MODELS: [&str; 4] = [
     "gpt-6.2-sol",
     "gpt-6.1-sol",
@@ -514,6 +557,7 @@ fn allowlist(patterns: &[&str]) -> Option<ModelAllowlist> {
 
 const FIVE_HOURS: u32 = 300;
 const WEEK: u32 = 10_080;
+const DAY: u32 = 1_440;
 
 fn reserve(default: f64, five_hour: Option<f64>, weekly: Option<f64>) -> ReserveConfig {
     ReserveConfig {
@@ -540,6 +584,8 @@ fn sample(now: DateTime<Utc>) -> Overview {
             available_models: listed(match provider {
                 Provider::Claude => &CLAUDE_MODELS,
                 Provider::Codex => &CODEX_MODELS,
+                // Gemini Code Assist lists no models.
+                Provider::Gemini => &[],
             }),
             windows,
             admission: Admission::Admit { headroom: 1.0 },
@@ -561,6 +607,9 @@ fn sample(now: DateTime<Utc>) -> Overview {
             window("five_hour", FIVE_HOURS, five.0, five.1, now),
             window("seven_day", WEEK, week.0, Some(week.1), now),
         ]
+    };
+    let gemini = |id, label, owner, node, windows| {
+        subscription(id, Provider::Gemini, label, owner, node, windows)
     };
     let codex_windows =
         |week: (f64, Duration)| vec![window("primary", WEEK, week.0, Some(week.1), now)];
@@ -649,6 +698,13 @@ fn sample(now: DateTime<Utc>) -> Overview {
                 codex_plus_windows((0.36, h(2)), (0.42, h(121))),
             )
         },
+        gemini(
+            "gemini-2c4e6a",
+            "gemini-me@gmail.com",
+            ME,
+            "bb-1",
+            vec![window("daily", DAY, 0.27, Some(h(9)), now)],
+        ),
     ];
     for sub in &mut subscriptions {
         sub.requests_last_hour = u64::from(sub.in_flight) * 9 + 3;
@@ -712,6 +768,7 @@ mod tests {
         let subs = &overview.subscriptions;
         assert!(subs.iter().any(|s| s.provider == Provider::Claude));
         assert!(subs.iter().any(|s| s.provider == Provider::Codex));
+        assert!(subs.iter().any(|s| s.provider == Provider::Gemini));
         assert!(subs.iter().any(|s| s.can_manage) && subs.iter().any(|s| !s.can_manage));
         assert!(subs.iter().any(|s| !s.online));
         assert!(subs.iter().any(|s| s.paused));
@@ -823,6 +880,7 @@ mod tests {
         assert!(has(
             &|e| e.provider == Provider::Codex && e.transport == Transport::Http
         ));
+        assert!(has(&|e| e.provider == Provider::Gemini && e.usage.is_some()));
         assert!(has(&|e| e.usage.is_some_and(|u| u.reasoning > 0)));
         assert!(has(&|e| e.usage.is_some_and(|u| u.cache_write > 0)));
     }

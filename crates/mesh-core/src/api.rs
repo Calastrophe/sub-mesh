@@ -216,7 +216,7 @@ pub struct TokenUsage {
     pub cache_write: u64,
     /// All output tokens, including reasoning tokens.
     pub output: u64,
-    /// Output tokens spent on reasoning. Only Codex reports them.
+    /// Output tokens spent on reasoning. Codex and Gemini report them.
     pub reasoning: u64,
 }
 

@@ -13,6 +13,8 @@ mod tracker;
 mod usage;
 mod websocket;
 
+#[cfg(test)]
+pub(crate) use models::Catalog;
 pub(crate) use models::ModelLists;
 
 use axum::extract::ws::{WebSocketUpgrade, rejection::WebSocketUpgradeRejection};
@@ -20,11 +22,11 @@ use axum::extract::{ConnectInfo, Request, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use chrono::{TimeDelta, Utc};
-use mesh_core::Provider;
 use mesh_core::api::Transport;
 use mesh_core::protocol::{
     DENIED_HEADER, DENIED_MODEL, HEADROOM_HEADER, HeadroomHint, RELAY_PREFIX,
 };
+use mesh_core::{GeminiMethod, Provider};
 use mesh_relay::MeshHeaders;
 use serde_json::{Value, json};
 
@@ -71,6 +73,16 @@ pub async fn codex(
     relay(&state, Provider::Codex, addr, upgrade, request).await
 }
 
+/// `ANY /gemini/{*path}`
+pub async fn gemini(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    upgrade: Upgrade,
+    request: Request,
+) -> Response {
+    relay(&state, Provider::Gemini, addr, upgrade, request).await
+}
+
 /// The path after `/<provider>`, such as `/v1/messages`.
 fn upstream_path(path: &str, provider: Provider) -> &str {
     path.strip_prefix('/')
@@ -78,16 +90,19 @@ fn upstream_path(path: &str, provider: Provider) -> &str {
         .unwrap_or("")
 }
 
-fn valid_relay_path(rest: &str) -> bool {
+/// Whether `rest` stays below the provider's relay route. A `:` in the
+/// first segment is refused unless the provider allows it there (see
+/// [`Provider::allows_first_segment`]), as the daemon's join does.
+fn valid_relay_path(provider: Provider, rest: &str) -> bool {
     let Some(relative) = rest.strip_prefix('/') else {
         return false;
     };
     !relative.starts_with('/')
         && !relative.contains('\\')
-        && !relative
+        && relative
             .split('/')
             .next()
-            .is_some_and(|first| first.contains(':'))
+            .is_none_or(|first| provider.allows_first_segment(first))
         && !relative.split('/').any(|segment| {
             let lower = segment.to_ascii_lowercase();
             lower.contains("%2f")
@@ -113,7 +128,25 @@ fn valid_endpoint(
             *method == axum::http::Method::POST && !websocket
         }
         (Provider::Codex, "/models") => *method == axum::http::Method::GET && !websocket,
+        (Provider::Gemini, rest) => GeminiMethod::from_path(rest).is_some_and(|gemini| {
+            let verb = if gemini.is_get() {
+                axum::http::Method::GET
+            } else {
+                axum::http::Method::POST
+            };
+            *method == verb && !websocket
+        }),
         _ => false,
+    }
+}
+
+/// Whether a request to `rest` names its model at the top level of its
+/// body. Of Gemini's methods only the generate calls do, as the daemon's
+/// allowlist check also assumes.
+fn names_model(provider: Provider, rest: &str) -> bool {
+    match provider {
+        Provider::Codex | Provider::Claude => true,
+        Provider::Gemini => GeminiMethod::from_path(rest).is_some_and(GeminiMethod::generates),
     }
 }
 
@@ -138,7 +171,11 @@ const CLAUDE_LIMIT_STATUSES: [&str; 3] = [
 
 /// Whether an upstream `429` of `provider` says that the account ran out.
 /// A Claude `429` without a rejected [`CLAUDE_LIMIT_STATUSES`] header is a
-/// short throttle of one request, which the client retries by itself.
+/// short throttle of one request, which the client retries by itself. A
+/// Gemini `429` never is: Gemini's quota is per model, so it speaks for one
+/// model (or a short throttle), and the CLI falls back to another model on
+/// it. The account's own exhaustion arrives through the usage poll's
+/// `daily` window.
 fn account_limited(provider: Provider, headers: &HeaderMap) -> bool {
     match provider {
         Provider::Claude => CLAUDE_LIMIT_STATUSES.iter().any(|name| {
@@ -148,6 +185,7 @@ fn account_limited(provider: Provider, headers: &HeaderMap) -> bool {
                 .is_some_and(|status| status.trim().eq_ignore_ascii_case("rejected"))
         }),
         Provider::Codex => true,
+        Provider::Gemini => false,
     }
 }
 
@@ -457,7 +495,7 @@ pub(crate) async fn relay_as(
     let (parts, body) = request.into_parts();
     let session = affinity::from_headers(provider, &parts.headers);
     let rest = upstream_path(parts.uri.path(), provider);
-    if !valid_relay_path(rest) {
+    if !valid_relay_path(provider, rest) {
         return (StatusCode::BAD_REQUEST, "invalid relay path\n").into_response();
     }
     let websocket = mesh_relay::is_websocket_upgrade(&parts.headers);
@@ -498,8 +536,8 @@ pub(crate) async fn relay_as(
             &job,
         ),
     };
-    if models::is_list(provider, &job.method, rest) {
-        return models::serve(&mut run, &job).await;
+    if let Some(catalog) = models::requested(provider, &job.method, rest) {
+        return models::serve(&mut run, &job, catalog).await;
     }
     let body = match http::read_body(
         &parts.headers,
@@ -512,7 +550,11 @@ pub(crate) async fn relay_as(
         Ok(body) => body,
         Err((status, message)) => return (status, message).into_response(),
     };
-    run.apply(affinity::http_hints(provider, &parts.headers, &body).await);
+    let mut hints = affinity::http_hints(provider, &parts.headers, &body).await;
+    if !names_model(provider, rest) {
+        hints.model = None;
+    }
+    run.apply(hints);
     http::relay(&mut run, &job, body).await
 }
 
@@ -533,19 +575,16 @@ struct Job<'a> {
     query: Option<&'a str>,
 }
 
-fn error_type(provider: Provider) -> &'static str {
-    match provider {
-        Provider::Claude => "overloaded_error",
-        Provider::Codex => "mesh_unavailable",
-    }
-}
-
-/// The JSON body for a refusal of `provider`'s request.
+/// The JSON body of the `503` refusal of `provider`'s request. Gemini's
+/// is Google's error envelope.
 fn refusal_body(provider: Provider, message: &str) -> Value {
-    let error = json!({"type": error_type(provider), "message": message});
+    let error = |kind: &str| json!({"type": kind, "message": message});
     match provider {
-        Provider::Claude => json!({"type": "error", "error": error}),
-        Provider::Codex => json!({"error": error}),
+        Provider::Claude => json!({"type": "error", "error": error("overloaded_error")}),
+        Provider::Codex => json!({"error": error("mesh_unavailable")}),
+        Provider::Gemini => json!({
+            "error": {"code": 503, "message": message, "status": "UNAVAILABLE"},
+        }),
     }
 }
 
@@ -560,8 +599,9 @@ fn unavailable(provider: Provider, message: &str) -> Response {
 }
 
 /// The JSON body for a request for a model that no account may serve, as
-/// `provider`'s own clients know it: Codex stops on `model_not_found` and
-/// Claude Code reports `not_found_error` and may fall back to another model.
+/// `provider`'s own clients know it: Codex stops on `model_not_found`,
+/// Claude Code reports `not_found_error` and may fall back to another model,
+/// and Gemini gets Google's `NOT_FOUND`.
 fn model_not_found_body(provider: Provider, model: Option<&str>) -> Value {
     let message = match model {
         Some(model) => format!("mesh: no account may serve the model {model}"),
@@ -578,6 +618,9 @@ fn model_not_found_body(provider: Provider, model: Option<&str>) -> Value {
                 "type": "invalid_request_error",
                 "code": "model_not_found",
             },
+        }),
+        Provider::Gemini => json!({
+            "error": {"code": 404, "message": message, "status": "NOT_FOUND"},
         }),
     }
 }

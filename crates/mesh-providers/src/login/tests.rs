@@ -74,12 +74,26 @@ fn query(url: &Url, key: &str) -> String {
         .into_owned()
 }
 
-#[tokio::test]
-async fn codex_login_through_the_callback() {
+/// The form of the code exchange that `server` received first.
+async fn exchange_form(server: &MockServer) -> std::collections::HashMap<String, String> {
+    let requests = server.received_requests().await.unwrap();
+    url::form_urlencoded::parse(&requests[0].body)
+        .into_owned()
+        .collect()
+}
+
+/// That the exchange sent the verifier of the challenge in `authorize_url`.
+fn assert_pkce(form: &std::collections::HashMap<String, String>, authorize_url: &Url) {
     use base64::Engine;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use sha2::{Digest, Sha256};
 
+    let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(form["code_verifier"].as_bytes()));
+    assert_eq!(challenge, query(authorize_url, "code_challenge"));
+}
+
+#[tokio::test]
+async fn codex_login_through_the_callback() {
     let server = MockServer::start().await;
     let id_token = crate::jwt::tests::make_jwt(&serde_json::json!({
         "email": "me@example.com",
@@ -143,8 +157,7 @@ async fn codex_login_through_the_callback() {
     assert_eq!(form["code"], "the-code");
     assert_eq!(form["client_id"], "app_EMoamEEZ73f0CkXaXp7hrann");
     assert_eq!(form["redirect_uri"], flow.redirect_uri);
-    let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(form["code_verifier"].as_bytes()));
-    assert_eq!(challenge, query(&url, "code_challenge"));
+    assert_pkce(&form, &url);
 }
 
 #[tokio::test]
@@ -263,4 +276,155 @@ async fn manual_input_checks_state() {
 
     let error = flow.read_code(&mut &b""[..], limit).await.unwrap_err();
     assert!(error.to_string().contains("no code"), "{error}");
+}
+
+const GEMINI_CLIENT_ID: &str =
+    "681255809395-oo8ft2oprdrnp9e3aqf6av3hmdib135j.apps.googleusercontent.com";
+
+/// A token endpoint that takes the one-time `code` once.
+async fn mock_gemini_token(server: &MockServer, code: &str) {
+    let id_token = crate::jwt::tests::make_jwt(&serde_json::json!({"email": "g@example.com"}));
+    let code: String = url::form_urlencoded::byte_serialize(code.as_bytes()).collect();
+    Mock::given(method("POST"))
+        .and(path("/token"))
+        .and(wiremock::matchers::body_string_contains(format!(
+            "code={code}&"
+        )))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "access_token": "ya29.a", "refresh_token": "1//r", "id_token": id_token,
+            "expires_in": 3599, "token_type": "Bearer",
+        })))
+        .expect(1)
+        .mount(server)
+        .await;
+}
+
+/// A project lookup that reads no environment and does not wait between
+/// polls.
+fn gemini_flow_setup(env_project: Option<&str>) -> gemini::Setup {
+    gemini::Setup {
+        env_project: env_project.map(str::to_owned),
+        poll_interval: Duration::ZERO,
+        poll_attempts: 1,
+    }
+}
+
+fn gemini_endpoints(server: &MockServer) -> Endpoints {
+    let mut endpoints = mock_endpoints(Provider::Gemini, server);
+    endpoints.upstream_base = format!("{}/", server.uri()).parse().unwrap();
+    endpoints
+}
+
+#[tokio::test]
+async fn gemini_login_through_the_callback_finds_the_project() {
+    let server = MockServer::start().await;
+    mock_gemini_token(&server, "4/0g-code").await;
+    Mock::given(method("POST"))
+        .and(path("/v1internal:loadCodeAssist"))
+        .and(wiremock::matchers::header("authorization", "Bearer ya29.a"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "currentTier": {"id": "free-tier"}, "cloudaicompanionProject": "managed-7",
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let endpoints = gemini_endpoints(&server);
+    assert_eq!(Endpoints::new(Provider::Gemini).callback_port, 0);
+    let mut flow = LoginFlow::begin(&endpoints, false).await.unwrap();
+    flow.gemini_setup = Some(gemini_flow_setup(Some("env-project")));
+    let url = flow.authorize_url().clone();
+    assert_eq!(url.host_str(), Some("accounts.google.com"));
+    assert_eq!(query(&url, "client_id"), GEMINI_CLIENT_ID);
+    assert_eq!(query(&url, "access_type"), "offline");
+    assert_eq!(query(&url, "prompt"), "consent");
+    assert_eq!(query(&url, "code_challenge_method"), "S256");
+    assert!(query(&url, "scope").contains("auth/cloud-platform"));
+    assert_eq!(query(&url, "redirect_uri"), flow.redirect_uri);
+    assert!(flow.redirect_uri.starts_with("http://127.0.0.1:"));
+    assert!(flow.redirect_uri.ends_with("/oauth2callback"));
+    let state = query(&url, "state");
+
+    let redirect = flow.redirect_uri.clone();
+    let browser = tokio::spawn(async move {
+        browser_visit(&redirect, &format!("code=4/0g-code&state={state}")).await;
+    });
+    let code = flow
+        .wait_for_callback(Duration::from_secs(10))
+        .await
+        .unwrap();
+    browser.await.unwrap();
+    let account = flow.complete(&reqwest::Client::new(), &code).await.unwrap();
+
+    assert!(account.id.as_str().starts_with("gemini-"));
+    assert_eq!(account.label.as_deref(), Some("g@example.com"));
+    assert_eq!(account.credentials.refresh_token.as_deref(), Some("1//r"));
+    // The project Google answers with wins over the one the user named.
+    assert_eq!(
+        account.credentials.gemini_project_id.as_deref(),
+        Some("managed-7")
+    );
+
+    let form = exchange_form(&server).await;
+    assert_eq!(form["grant_type"], "authorization_code");
+    assert_eq!(form["code"], "4/0g-code");
+    assert_eq!(form["client_id"], GEMINI_CLIENT_ID);
+    assert_eq!(form["client_secret"], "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");
+    assert_eq!(form["redirect_uri"], flow.redirect_uri);
+    assert!(!form.contains_key("state"));
+    assert_pkce(&form, &url);
+}
+
+#[tokio::test]
+async fn gemini_manual_login_uses_the_code_page_and_needs_a_project() {
+    let server = MockServer::start().await;
+    mock_gemini_token(&server, "4/0first").await;
+    mock_gemini_token(&server, "4/0second").await;
+    Mock::given(method("POST"))
+        .and(path("/v1internal:loadCodeAssist"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"currentTier": {"id": "standard-tier"}})),
+        )
+        .mount(&server)
+        .await;
+
+    let endpoints = gemini_endpoints(&server);
+    let mut flow = LoginFlow::begin(&endpoints, true).await.unwrap();
+    assert_eq!(flow.redirect_uri, "https://codeassist.google.com/authcode");
+    assert_eq!(
+        query(flow.authorize_url(), "redirect_uri"),
+        "https://codeassist.google.com/authcode"
+    );
+    let paste = async |flow: &LoginFlow<'_>, line: &str| {
+        flow.read_code(&mut line.as_bytes(), Duration::from_secs(5))
+            .await
+            .unwrap()
+    };
+    let code = paste(&flow, "4/0first\n").await;
+    assert_eq!(code, "4/0first");
+
+    flow.gemini_setup = Some(gemini_flow_setup(None));
+    let error = flow
+        .complete(&reqwest::Client::new(), &code)
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("GOOGLE_CLOUD_PROJECT"),
+        "{error}"
+    );
+
+    let code = paste(&flow, "4/0second\n").await;
+    flow.gemini_setup = Some(gemini_flow_setup(Some("my-proj")));
+    let account = flow.complete(&reqwest::Client::new(), &code).await.unwrap();
+    assert_eq!(
+        account.credentials.gemini_project_id.as_deref(),
+        Some("my-proj")
+    );
+    let form = exchange_form(&server).await;
+    assert_eq!(
+        form["redirect_uri"],
+        "https://codeassist.google.com/authcode"
+    );
+    server.verify().await;
 }

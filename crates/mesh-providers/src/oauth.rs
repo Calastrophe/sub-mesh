@@ -1,4 +1,4 @@
-//! The OAuth plumbing shared by both providers: authorize URLs, the token
+//! The OAuth plumbing shared by every provider: authorize URLs, the token
 //! endpoint (code exchange and refresh), and error classification.
 
 use std::collections::BTreeMap;
@@ -11,7 +11,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use url::Url;
 
-use crate::{Credentials, Endpoints, ProviderError, claude, codex, jwt};
+use crate::{Credentials, Endpoints, ProviderError, claude, codex, gemini, jwt};
 
 /// Timeout for one request to a provider endpoint.
 pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -30,13 +30,22 @@ pub(crate) enum Encoding {
 /// The fixed OAuth client settings of one provider.
 pub(crate) struct OAuthApp {
     pub(crate) client_id: &'static str,
+    /// Sent on code exchange and refresh, for an installed-app client that
+    /// has one.
+    pub(crate) client_secret: Option<&'static str>,
     pub(crate) scope: &'static str,
     /// Scope sent on refresh, when the provider wants one.
     pub(crate) refresh_scope: Option<&'static str>,
+    /// Host of the local callback, which is part of the registered redirect URI.
+    pub(crate) callback_host: &'static str,
     /// Path of the local callback, which is part of the registered redirect URI.
     pub(crate) callback_path: &'static str,
+    /// Redirect URI of the manual login, when the provider has a page that
+    /// shows the code instead of sending it to the local callback.
+    pub(crate) manual_redirect_uri: Option<&'static str>,
     pub(crate) extra_authorize_params: &'static [(&'static str, &'static str)],
     pub(crate) exchange_encoding: Encoding,
+    pub(crate) refresh_encoding: Encoding,
     /// Whether the code exchange body repeats the `state`.
     pub(crate) exchange_sends_state: bool,
 }
@@ -45,6 +54,7 @@ pub(crate) fn app(provider: Provider) -> &'static OAuthApp {
     match provider {
         Provider::Codex => &codex::APP,
         Provider::Claude => &claude::APP,
+        Provider::Gemini => &gemini::APP,
     }
 }
 
@@ -80,6 +90,7 @@ impl TokenResponse {
         match provider {
             Provider::Codex => codex::identity(self),
             Provider::Claude => claude::identity(self),
+            Provider::Gemini => gemini::identity(self),
         }
     }
 
@@ -118,6 +129,7 @@ impl TokenResponse {
             refresh_token: self.refresh_token.filter(|token| !token.is_empty()),
             chatgpt_account_id: identity.chatgpt_account_id,
             email: identity.email,
+            gemini_project_id: None,
         })
     }
 }
@@ -173,6 +185,9 @@ pub(crate) async fn exchange_code(
     if app.exchange_sends_state {
         params.push(("state", exchange.state));
     }
+    if let Some(secret) = app.client_secret {
+        params.push(("client_secret", secret));
+    }
     post_token(client, &endpoints.token_url, app.exchange_encoding, &params).await
 }
 
@@ -197,9 +212,13 @@ pub(crate) async fn refresh(
     if let Some(scope) = app.refresh_scope {
         params.push(("scope", scope));
     }
+    if let Some(secret) = app.client_secret {
+        params.push(("client_secret", secret));
+    }
 
     let now = Utc::now();
-    let tokens = match post_token(client, &endpoints.token_url, Encoding::Json, &params).await {
+    let tokens = match post_token(client, &endpoints.token_url, app.refresh_encoding, &params).await
+    {
         Ok(tokens) => tokens,
         Err(ProviderError::Status { status, body })
             if status == 401 || REJECTED_REFRESH_CODES.contains(&body.as_str()) =>
@@ -218,6 +237,7 @@ pub(crate) async fn refresh(
         .chatgpt_account_id
         .or_else(|| credentials.chatgpt_account_id.take());
     refreshed.email = refreshed.email.or_else(|| credentials.email.take());
+    refreshed.gemini_project_id = credentials.gemini_project_id.take();
     *credentials = refreshed;
     Ok(())
 }

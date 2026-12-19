@@ -14,11 +14,15 @@ const SCOPES: &str =
 
 pub(crate) const APP: OAuthApp = OAuthApp {
     client_id: "9d1c250a-e61b-44d9-88ed-5944d1962f5e",
+    client_secret: None,
     scope: SCOPES,
     refresh_scope: Some(SCOPES),
+    callback_host: "localhost",
     callback_path: "/callback",
+    manual_redirect_uri: None,
     extra_authorize_params: &[("code", "true")],
     exchange_encoding: Encoding::Json,
+    refresh_encoding: Encoding::Json,
     exchange_sends_state: true,
 };
 
@@ -250,6 +254,7 @@ mod tests {
             expires_at: None,
             chatgpt_account_id: None,
             email: None,
+            gemini_project_id: None,
         };
         let mut map = headers(&[(
             "anthropic-beta",

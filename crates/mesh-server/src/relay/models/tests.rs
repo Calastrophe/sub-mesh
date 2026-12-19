@@ -9,8 +9,8 @@ fn kept<'a>(entries: &'a [(String, &RawValue)]) -> Vec<(&'a str, &'a RawValue)> 
         .collect()
 }
 
-fn listed(provider: Provider, body: &str) -> Vec<String> {
-    entries(provider, body.as_bytes())
+fn listed(catalog: Catalog, body: &str) -> Vec<String> {
+    entries(catalog, body.as_bytes())
         .unwrap()
         .into_iter()
         .map(|(id, _)| id)
@@ -43,12 +43,30 @@ fn cache_enforces_the_total_byte_budget_and_rejects_old_replacements() {
 
 #[test]
 fn only_a_get_of_the_exact_list_path_is_a_list() {
-    assert!(is_list(Provider::Codex, &Method::GET, "/models"));
-    assert!(is_list(Provider::Claude, &Method::GET, "/v1/models"));
-    assert!(!is_list(Provider::Codex, &Method::POST, "/models"));
-    assert!(!is_list(Provider::Codex, &Method::HEAD, "/models"));
-    assert!(!is_list(Provider::Codex, &Method::GET, "/v1/models"));
-    assert!(!is_list(Provider::Claude, &Method::GET, "/models"));
+    let list = |provider, method: &Method, rest| requested(provider, method, rest);
+    assert_eq!(
+        list(Provider::Codex, &Method::GET, "/models"),
+        Some(Catalog::Codex)
+    );
+    assert_eq!(
+        list(Provider::Claude, &Method::GET, "/v1/models"),
+        Some(Catalog::Claude)
+    );
+    assert_eq!(list(Provider::Codex, &Method::POST, "/models"), None);
+    assert_eq!(list(Provider::Codex, &Method::HEAD, "/models"), None);
+    assert_eq!(list(Provider::Codex, &Method::GET, "/v1/models"), None);
+    assert_eq!(list(Provider::Claude, &Method::GET, "/models"), None);
+    for rest in [
+        "",
+        "/models",
+        "/v1/models",
+        "/models/",
+        "/models/gpt-5",
+        "/v1/models/x",
+        "/responses",
+    ] {
+        assert_eq!(list(Provider::Gemini, &Method::GET, rest), None, "{rest}");
+    }
     for rest in [
         "",
         "/models/",
@@ -57,7 +75,11 @@ fn only_a_get_of_the_exact_list_path_is_a_list() {
         "/responses",
     ] {
         for provider in Provider::ALL {
-            assert!(!is_list(provider, &Method::GET, rest), "{provider} {rest}");
+            assert_eq!(
+                list(provider, &Method::GET, rest),
+                None,
+                "{provider} {rest}"
+            );
         }
     }
 }
@@ -65,17 +87,17 @@ fn only_a_get_of_the_exact_list_path_is_a_list() {
 #[test]
 fn entries_are_keyed_by_slug_for_codex_and_by_id_for_claude() {
     let codex = r#"{"models":[{"slug":"a","id":"x"},{"slug":"b"}]}"#;
-    assert_eq!(listed(Provider::Codex, codex), ["a", "b"]);
-    assert!(entries(Provider::Claude, codex.as_bytes()).is_none());
+    assert_eq!(listed(Catalog::Codex, codex), ["a", "b"]);
+    assert!(entries(Catalog::Claude, codex.as_bytes()).is_none());
     let claude = r#"{"data":[{"id":"a","slug":"x"},{"id":"b"}],"has_more":false}"#;
-    assert_eq!(listed(Provider::Claude, claude), ["a", "b"]);
-    assert!(entries(Provider::Codex, claude.as_bytes()).is_none());
+    assert_eq!(listed(Catalog::Claude, claude), ["a", "b"]);
+    assert!(entries(Catalog::Codex, claude.as_bytes()).is_none());
 }
 
 #[test]
 fn an_entry_without_a_usable_key_is_left_out() {
     let body = r#"{"models":[{"slug":"a"},{},{"slug":""},{"slug":7},{"slug":null},"b",{"name":"c"},{"slug":"d"}]}"#;
-    assert_eq!(listed(Provider::Codex, body), ["a", "d"]);
+    assert_eq!(listed(Catalog::Codex, body), ["a", "d"]);
 }
 
 #[test]
@@ -89,13 +111,10 @@ fn an_answer_that_is_not_a_list_is_unreadable() {
         r#"{"models":"a"}"#,
         r#"{"models":[]} trailing"#,
     ] {
-        assert!(
-            entries(Provider::Codex, body.as_bytes()).is_none(),
-            "{body}"
-        );
+        assert!(entries(Catalog::Codex, body.as_bytes()).is_none(), "{body}");
     }
     assert_eq!(
-        listed(Provider::Codex, r#"{"models":[]}"#),
+        listed(Catalog::Codex, r#"{"models":[]}"#),
         Vec::<String>::new()
     );
 }
@@ -105,9 +124,9 @@ fn a_codex_list_keeps_every_entry_as_it_was_sent() {
     let first = "{ \"slug\":\"a\",\n  \"base_instructions\":\"line\\nbreak \\u00e9\",\"n\":1.50 }";
     let second = r#"{"slug":"b","priority":2}"#;
     let body = format!(r#"{{"models":[{first}, {second}],"other":true}}"#);
-    let parsed = entries(Provider::Codex, body.as_bytes()).unwrap();
+    let parsed = entries(Catalog::Codex, body.as_bytes()).unwrap();
     assert_eq!(
-        String::from_utf8(render(Provider::Codex, &kept(&parsed))).unwrap(),
+        String::from_utf8(render(Catalog::Codex, &kept(&parsed))).unwrap(),
         format!(r#"{{"models":[{first},{second}]}}"#)
     );
 }
@@ -115,8 +134,8 @@ fn a_codex_list_keeps_every_entry_as_it_was_sent() {
 #[test]
 fn a_claude_list_is_a_page_without_more() {
     let body = r#"{"data":[{"type":"model","id":"claude-a","display_name":"A"},{"type":"model","id":"claude-\"b"}],"has_more":true,"first_id":"x","last_id":"y"}"#;
-    let parsed = entries(Provider::Claude, body.as_bytes()).unwrap();
-    let rendered = render(Provider::Claude, &kept(&parsed));
+    let parsed = entries(Catalog::Claude, body.as_bytes()).unwrap();
+    let rendered = render(Catalog::Claude, &kept(&parsed));
     let text = String::from_utf8(rendered.clone()).unwrap();
     assert_eq!(
         text,
@@ -128,9 +147,9 @@ fn a_claude_list_is_a_page_without_more() {
 
 #[test]
 fn an_empty_list_still_has_its_envelope() {
-    assert_eq!(render(Provider::Codex, &[]), br#"{"models":[]}"#);
+    assert_eq!(render(Catalog::Codex, &[]), br#"{"models":[]}"#);
     assert_eq!(
-        render(Provider::Claude, &[]),
+        render(Catalog::Claude, &[]),
         br#"{"data":[],"has_more":false,"first_id":null,"last_id":null}"#
     );
 }

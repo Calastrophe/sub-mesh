@@ -179,6 +179,7 @@ h1, h2, h6, p { margin: 0; }
 .pdot { width: 9px; height: 9px; border-radius: 50%; display: inline-block; margin-right: 4px; flex: none; }
 .pdot-claude { background: #d9805a; }
 .pdot-codex { background: #7aa2ff; }
+.pdot-gemini { background: #5cb87a; }
 
 /* ---------- provider summary cards ---------- */
 

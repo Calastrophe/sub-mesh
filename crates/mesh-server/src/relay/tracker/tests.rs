@@ -163,6 +163,27 @@ fn only_model_endpoints_are_scanned_for_usage() {
     );
     assert_eq!(kind(Provider::Claude, "v1/messages", ok, &stream), "events");
     assert_eq!(kind(Provider::Claude, "v1/messages", ok, &json), "document");
+    assert_eq!(
+        kind(
+            Provider::Gemini,
+            "v1internal:streamGenerateContent",
+            ok,
+            &stream
+        ),
+        "events"
+    );
+    assert_eq!(
+        kind(Provider::Gemini, "v1internal:generateContent", ok, &json),
+        "document"
+    );
+    assert_eq!(
+        kind(Provider::Gemini, "v1internal:countTokens", ok, &json),
+        "nothing"
+    );
+    assert_eq!(
+        kind(Provider::Gemini, "v1internal:loadCodeAssist", ok, &json),
+        "nothing"
+    );
 
     assert_eq!(kind(Provider::Codex, "models", ok, &json), "nothing");
     assert_eq!(kind(Provider::Claude, "v1/models", ok, &json), "nothing");
@@ -295,4 +316,64 @@ fn a_sniffed_stream_loses_no_bytes_that_decided_it() {
     );
     assert_eq!(found.responses, 1);
     assert_eq!(found.usage.map(|usage| usage.input), Some(1));
+}
+
+#[test]
+fn a_gemini_stream_counts_its_last_usage_snapshot() {
+    let stream = concat!(
+        "data: {\"response\": {\"candidates\": [{\"content\": {\"parts\": [{\"text\": \"Hi\"}]}}],",
+        " \"usageMetadata\": {\"promptTokenCount\": 50, \"candidatesTokenCount\": 1, \"totalTokenCount\": 51}},",
+        " \"traceId\": \"t\"}\r\n\r\n",
+        "data: {\"response\": {\"candidates\": [{\"content\": {\"parts\": [{\"text\": \" there\"}]},\r\n",
+        ": keep-alive\r\n",
+        "data: \"finishReason\": \"STOP\"}], \"usageMetadata\": {\"promptTokenCount\": 50,\r\n",
+        "data:\r\n",
+        "data: \"cachedContentTokenCount\": 20, \"candidatesTokenCount\": 6, \"thoughtsTokenCount\": 4,\r\n",
+        "data: \"totalTokenCount\": 60}}, \"traceId\": \"t\"}",
+    );
+    for ending in ["", "\r\n", "\r\n\r\n"] {
+        let wire = format!("{stream}{ending}");
+        for size in [1, 9, wire.len()] {
+            let chunks: Vec<&[u8]> = wire.as_bytes().chunks(size).collect();
+            let found = read(
+                event_stream(Provider::Gemini, "v1internal:streamGenerateContent"),
+                &chunks,
+            );
+            assert_eq!(found.responses, 1, "chunks of {size}");
+            let usage = found.usage.unwrap();
+            assert_eq!(
+                (usage.input, usage.cache_read, usage.output, usage.reasoning),
+                (50, 20, 10, 4),
+                "chunks of {size}"
+            );
+        }
+    }
+}
+
+#[test]
+fn gemini_discards_an_oversized_event_through_its_blank_line() {
+    let usage = b"data: {\"response\":{\"usageMetadata\":{\"promptTokenCount\":3}}}\n";
+    for line_count in [1, 3] {
+        let mut oversized = b"data: ".to_vec();
+        oversized.resize(MAX_EVENT_BYTES / line_count + 10, b' ');
+        oversized.push(b'\n');
+        let mut scan = event_stream(Provider::Gemini, "v1internal:streamGenerateContent");
+        for _ in 0..line_count {
+            for chunk in oversized.chunks(10_000) {
+                scan.observe(chunk);
+            }
+        }
+        scan.observe(usage);
+        scan.observe(b"\r\n");
+        let Scan::Events { lines, tally } = &scan else {
+            panic!("expected an event stream");
+        };
+        assert_eq!(tally.completion().responses, 0, "{line_count} lines");
+        assert!(lines.event.as_ref().unwrap().bytes.capacity() <= RETAINED_LINE_BYTES);
+
+        scan.observe(usage);
+        let found = scan.completion();
+        assert_eq!(found.responses, 1, "{line_count} lines");
+        assert_eq!(found.usage.unwrap().input, 3);
+    }
 }
