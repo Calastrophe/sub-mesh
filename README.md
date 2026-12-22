@@ -158,7 +158,12 @@ model_catalog_url = "http://mesh-host:7070/codex/models"
 wire_api = "responses"
 env_key = "MESH_API_KEY"
 supports_websockets = true
+http_headers = { "x-openai-actor-authorization" = "mesh" }
 ```
+
+The header enables Codex CLI's native `image_gen` tool. The daemon removes
+it before forwarding requests to ChatGPT. If you restrict Codex models,
+include `gpt-image-2` in the allowlist for accounts that should handle images.
 
 ### Gemini CLI in T3 Code
 

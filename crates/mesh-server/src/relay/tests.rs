@@ -166,6 +166,17 @@ fn only_a_gemini_relay_path_may_name_a_custom_method() {
 }
 
 #[test]
+fn codex_image_endpoints_only_accept_http_posts() {
+    for path in ["/images/generations", "/images/edits"] {
+        assert!(valid_endpoint(Provider::Codex, &Method::POST, path, false));
+        assert!(!valid_endpoint(Provider::Codex, &Method::GET, path, false));
+        for method in [Method::GET, Method::POST] {
+            assert!(!valid_endpoint(Provider::Codex, &method, path, true));
+        }
+    }
+}
+
+#[test]
 fn only_supported_provider_endpoints_and_methods_are_relayed() {
     for (provider, method, path, websocket, expected) in [
         (Provider::Claude, Method::POST, "/v1/messages", false, true),

@@ -400,3 +400,72 @@ async fn the_messages_mesh_makes_are_logged() {
         Some("mesh: no account may serve the model other")
     );
 }
+
+#[tokio::test]
+async fn codex_images_route_by_allowlist_and_log_json_usage_even_when_unlisted() {
+    let stub = Stub::new();
+    // The encoded image exceeds the tracker's JSON tail buffer.
+    let document = serde_json::json!({
+        "data": [{"b64_json": "A".repeat(32 * 1024)}],
+        "usage": {"input_tokens": 12, "output_tokens": 64, "total_tokens": 76}
+    })
+    .to_string();
+    let requests = [
+        (
+            "images/generations",
+            r#"{"model":"gpt-image-2","prompt":"a lake"}"#,
+        ),
+        (
+            "images/edits",
+            r#"{"images":[{"image_url":"data:image/png;base64,YQ=="}],"model":"gpt-image-2","prompt":"add a boat"}"#,
+        ),
+    ];
+    for (path, _) in requests {
+        stub.on(
+            Method::POST,
+            &format!("/relay/b/{path}"),
+            Reply::status(200)
+                .header("content-type", "application/json")
+                .body(document.clone()),
+        );
+    }
+    let state = relay_state(
+        stub.router(),
+        vec![
+            models::codex("a", Some(&["gpt-5"])),
+            models::codex("b", Some(&["gpt-image-2"])),
+        ],
+    )
+    .await;
+    state.with_registry(|r| {
+        r.record_models(&"b".parse().unwrap(), vec!["gpt-5".to_owned()]);
+    });
+    let addr = serve(state.clone()).await;
+    let client = reqwest::Client::new();
+    for (path, body) in requests {
+        let response = client
+            .post(format!("http://{addr}/codex/{path}"))
+            .header("content-type", "application/json")
+            .body(body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(response.headers()["content-type"], "application/json");
+        assert_eq!(response.text().await.unwrap(), document);
+    }
+    let entries = completed(&state, requests.len()).await;
+    assert_eq!(entries.len(), requests.len());
+    let seen = stub.seen();
+    assert_eq!(seen.len(), requests.len());
+    for ((path, body), request) in requests.into_iter().zip(seen) {
+        assert_eq!(request.path, format!("/relay/b/{path}"));
+        assert_eq!(request.body.as_ref(), body.as_bytes());
+        let entry = entries.iter().find(|entry| entry.path == path).unwrap();
+        assert_eq!(entry.model.as_deref(), Some("gpt-image-2"));
+        assert_eq!(entry.account_id.as_ref().unwrap().as_str(), "b");
+        assert_eq!((entry.status, entry.attempts, entry.responses), (200, 1, 1));
+        assert_eq!(entry.error, None);
+        assert_eq!(entry.usage, Some(usage(12, 0, 0, 64, 0)));
+    }
+}

@@ -35,6 +35,8 @@ const ACCOUNT_ID_HEADER: HeaderName = HeaderName::from_static("chatgpt-account-i
 /// Replace the consumer's credentials with this account's.
 pub(crate) fn apply_auth(credentials: &Credentials, headers: &mut HeaderMap) {
     crate::auth::replace_bearer(headers, &credentials.access_token);
+    // Codex CLI uses this placeholder to enable native image generation.
+    headers.remove("x-openai-actor-authorization");
     headers.remove(ACCOUNT_ID_HEADER);
     if let Some(account_id) = &credentials.chatgpt_account_id {
         match HeaderValue::from_str(account_id) {
@@ -211,6 +213,30 @@ mod tests {
     use super::*;
     use crate::test_headers as headers;
     use serde_json::json;
+
+    #[test]
+    fn auth_removes_the_clients_actor_authorization() {
+        let credentials = Credentials {
+            access_token: "token".to_owned(),
+            refresh_token: None,
+            expires_at: None,
+            chatgpt_account_id: Some("account".to_owned()),
+            email: None,
+            gemini_project_id: None,
+        };
+        let mut map = headers(&[
+            ("authorization", "Bearer mesh"),
+            ("x-openai-actor-authorization", "mesh"),
+        ]);
+        map.append(
+            "x-openai-actor-authorization",
+            HeaderValue::from_static("other"),
+        );
+        apply_auth(&credentials, &mut map);
+        assert!(!map.contains_key("x-openai-actor-authorization"));
+        assert_eq!(map["authorization"], "Bearer token");
+        assert_eq!(map[ACCOUNT_ID_HEADER], "account");
+    }
 
     fn now() -> DateTime<Utc> {
         DateTime::from_timestamp(1_700_000_000, 0).unwrap()
