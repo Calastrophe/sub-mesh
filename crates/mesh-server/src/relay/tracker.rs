@@ -259,7 +259,10 @@ fn is_encoded(headers: &HeaderMap) -> bool {
 /// The endpoints whose answers report token usage.
 fn is_model_endpoint(provider: Provider, path: &str) -> bool {
     match provider {
-        Provider::Codex => matches!(path, "responses" | "responses/compact"),
+        Provider::Codex => matches!(
+            path,
+            "responses" | "responses/compact" | "images/generations" | "images/edits"
+        ),
         Provider::Claude => path == "v1/messages",
         Provider::Gemini => GeminiMethod::from_path(path).is_some_and(GeminiMethod::generates),
     }

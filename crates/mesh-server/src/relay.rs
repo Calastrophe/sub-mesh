@@ -124,7 +124,7 @@ fn valid_endpoint(
             (*method == axum::http::Method::POST && !websocket)
                 || (*method == axum::http::Method::GET && websocket)
         }
-        (Provider::Codex, "/responses/compact") => {
+        (Provider::Codex, "/responses/compact" | "/images/generations" | "/images/edits") => {
             *method == axum::http::Method::POST && !websocket
         }
         (Provider::Codex, "/models") => *method == axum::http::Method::GET && !websocket,
